@@ -1,5 +1,7 @@
 # What to do under unified-KV pressure: admission control vs suspension (simulation, 2026-10-26)
 
+> Update 2026-11-03: KVSWAP-POLICY.md follows this up for the KV-swap v2 design. Once evicted requests are recomputed, reserving nothing at admission beat the output-estimate reservation favoured here. That note proposes the admission, eviction, resume and deadline policy.
+
 Question: when concurrent requests outgrow llama-server's shared `--kv-unified` pool, which policy should the server use? The KV-swap branch (`kv-swap-mvp`, f7d4450c6) suspends the largest active requests to the RAM prompt cache. This compares it with alternatives on the same loads.
 
 ## Method

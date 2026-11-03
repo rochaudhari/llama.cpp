@@ -1,9 +1,10 @@
 # KV swapping: policy simulation and benchmarks
 
-What should llama-server do when concurrent requests outgrow its unified KV pool: suspend requests to RAM, as the kv-swap branch does, or admit only what fits? `KVSWAP.md` has the method, the results and the recommendation. This file says how to run everything. Commands run from this directory.
+What should llama-server do when concurrent requests outgrow its unified KV pool: suspend requests to RAM, as the kv-swap branch does, or admit only what fits? `KVSWAP.md` has the method, the results and the recommendation. `KVSWAP-POLICY.md` follows it up for the KV-swap v2 design: the proposed admission, eviction, resume and deadline policy, with its results. This file says how to run everything. Commands run from this directory.
 
 - `scripts/kvswap_sim.py`: the simulator. It models the server, the policies and the workloads. Python 3, standard library, no GPU.
 - `scripts/kvswap_grid.py`: runs the simulator over a grid of settings and ranks the policies.
+- `scripts/kvswap_eviction.py`: the v2 policy study. It reruns policies on the grid points that evict, runs the sampled experiments, and prints the tables in KVSWAP-POLICY.md.
 - `scripts/pinbench.cu`, `scripts/restorebench.cu`: what saving a slot's KV state to host memory and restoring it cost, the two copies a suspension makes.
 - `scripts/returning.py`, with `gen.py` and `runinfo.py`: the multi-turn client used to check the simulator against a real server.
 
@@ -50,6 +51,14 @@ python3 scripts/kvswap_grid.py --summarize data/kvswap-sim/mygrid
 - A full grid takes about 15 minutes with 28 jobs (`--jobs`).
 - `--only key=value,...` runs part of it, e.g. `--only workload=agents,pool=65536`.
 - KVSWAP.md lists the grids behind its tables and the commands to rerun them. All grids are seeded.
+
+For the v2 policy study, KVSWAP-POLICY.md lists the exact commands. For example:
+
+```sh
+python3 scripts/kvswap_eviction.py followup --out grid11 --policies prop,prop-ff   # needs grid10
+python3 scripts/kvswap_eviction.py sample room                                     # needs grid10 and grid11
+python3 scripts/kvswap_eviction.py summary grid13
+```
 
 ## Copy costs
 
