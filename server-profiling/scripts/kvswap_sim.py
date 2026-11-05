@@ -1,48 +1,27 @@
-"""Simulate the unified KV pool under pressure and compare how the server chooses what to suspend.
+"""Simulate llama-server under unified-KV pressure and compare policies on the same requests.
 
-No GPU: a step-time model fitted to llama-server measurements on an A40 (Qwen3-30B-A3B Q4_K_M, f16 KV, shared KV) stands in
-for the decode loop. Copies cost what pinbench measured: bytes at the save rate, plus one call per contiguous run of
-cells, per layer, for K and V. The point is the comparison between policies on the same load; absolute times are only
-as good as the model. Restore costs come from restorebench.
+No GPU: a step-time model fitted to llama-server measurements on an A40 stands in for the decode loop (--model). The
+RAM prompt cache's copies cost what pinbench and restorebench measured: bytes at the copy rate, plus one call per
+contiguous run of cells, per layer, for K and V. The point is the comparison between policies on the same load;
+absolute times are only as good as the model.
 
-The server follows the kv-swap-mvp branch (f7d4450c6): one unified pool; each step one token per
-generating request plus prompt chunks up to n_batch; --cache-idle-slots saves and clears every other idle slot when a
-task starts; the RAM prompt cache is FIFO with a byte limit and hands an entry back on load; suspended snapshots are
-protected entries; at most one restore per step, followed by a step for the restored request alone.
-Not modelled: prefix sharing between slots, hybrid/recurrent memory, speculative decoding, CUDA graph churn.
+The server: one unified pool (--pool cells) shared by --slots slots; each step one token per generating request plus
+prompt chunks up to --n-batch; the RAM prompt cache (--cache-ram) is FIFO with a byte limit and hands an entry back on
+load; --cache-idle-slots saves and clears the other idle slots when a task starts (--idle-before-load: before the task
+loads its cached prompt instead of after). Not modelled: prefix sharing between slots, hybrid/recurrent memory,
+speculative decoding, CUDA graph churn.
 
-Policies:
-  fail     master: purge idle slots, then error every processing request
-  largest  the branch: save idle slots, suspend the largest requests, restore FIFO; an episode that cannot reserve
-           RAM falls back to master's path
-  bestfit  the branch, with the cheapest victim to copy instead of the largest
-  tiered   trim prompt chunks, then idle slots (LRU, saved only without evicting), then the cheapest set of swaps and
-           recomputes within RAM, then fail one request; new tasks wait while a victim has waited too long
-  newest   vLLM-like: recompute the most recently admitted request; no new tasks while one waits
-  admit    no swapping: start a task only if every running task's prompt + max_tokens fits in the pool
-  v2-k     llama-kv-swap-mvp-v2: admit on known work, recompute the requests with the fewest retained tokens
-           (v2-g adds the shared guard, v2-m1/v2-m2 reserve 1x/2x the average output)
-  v2-few   v2-g with prompt chunks and resumes in arrival order; a request with nothing resident waits instead
-  v2-new   v2-few, evicting the newest arrival
-  v2-old   v2-few, never evicting the oldest running request
-  v2-cap   v2-few among requests evicted fewer than --evict-cap times, then the newest
-  prop     v2-old with ties going to the newer request; prop-ff resumes the oldest evicted request that fits, not
-           strictly the oldest; prop-cap is prop among requests evicted fewer than --evict-cap times, then among all
-  proposal the agreed design: v2's admission order with the oldest queued request overtaken at most --overtake-cap
-           times, prop's eviction, resume once --resume-frac of the pool is free beyond the replay (proposal-nocap
-           without the cap); v2-lit: v2's specs read literally (keep admitting the oldest request that fits while
-           evicted requests wait, resume the oldest evicted request that fits)
-  master   fail, with llama-server's retry at half the batch size: a step processes what fits, and only when no
-           token fits does every processing request get an error
-  v3-wm    llama-kv-swap-mvp-v3-clean (ced8d91dd): free-cell watermarks (--wm-low, --wm-critical percent) pause all
-           but the oldest half / the oldest running request, keeping their KV; no eviction; master's overflow path
-  v3-evict v3-wm with an eviction fallback instead of master's path (paused requests first, fewest tokens, never the
-           oldest; recomputed later)
-  prop-pause  the proposal, pausing at the watermarks as v3-wm does before it evicts (paused requests first)
-  Aliases: watermark-pause = v3-wm, admit-evict = proposal.
+Policies (none knows how long an output will be):
+  master           llama-server today: when a step doesn't fit, purge idle slots, then process what fits (the retry at
+                   half the batch size); only when no token fits does every processing request get an error
+  watermark-pause  pausing at free-cell watermarks: at --wm-low percent free only the oldest half of the running
+                   requests run, at --wm-critical percent only the oldest; paused requests keep their KV; no eviction,
+                   so a step that still doesn't fit takes master's path
+  admit-evict      the proposed policy (KVSWAP.md): admission on known work, eviction by recompute of the request with
+                   the fewest tokens (never the oldest), the oldest evicted request resumes first
 
-Scoring: goodput (completed workflows, or requests, per hour); failures, pauses and waits next to it.
-usage: kvswap_sim.py --workload agents --pool 65536 --slots 8 --workflows 10 [--policies fail,largest,tiered]
+Scoring: completed workflows (agents) or requests per hour, failures, evictions, pauses and waits.
+usage: kvswap_sim.py --workload agents --pool 65536 --slots 8 --idle-before-load [--policies master,admit-evict]
        kvswap_sim.py --workload generic --rate 0.5 --requests 300 --prompt-tokens 8000 --gen-tokens 512
        kvswap_sim.py --selftest
 """
@@ -73,7 +52,7 @@ MODELS = {
     # at 16 (nsys traces on the A40): cpu
     "moe30b": dict(cell_bytes=98304, attn_layers=48, tok=0.237e-3, att=10.1e-9, dec_att=0.185e-6, cpu=(0.0, 0.34e-3)),
     # Qwen3.6-27B Q4_K_M (dense; full attention every 4th of 64 layers, 4 KV heads x 256, f16): llama-batched-bench
-    # -kvu at 4K and 16K, 1-16 sequences (data/kvswap-sim/calib), plus the server's CPU time per step over the engine
+    # -kvu at 4K and 16K, 1-16 sequences (README.md), plus the server's CPU time per step over the engine
     "dense27b": dict(cell_bytes=65536, attn_layers=16, tok=0.676e-3, att=6.8e-9, dec_att=0.115e-6,
                      dec=[(1, 32.3e-3), (4, 40.0e-3), (8, 59.7e-3), (16, 67.5e-3)], srv=(0.3e-3, 0.32e-3)),
 }
@@ -91,7 +70,6 @@ class Model:
         self.save_call = a.copy_us * 1e-6
         self.restore_call = a.restore_copy_us * 1e-6
         self.shared = a.attn == "shared"
-        self.gather = a.gather
         self.prefill_scale = a.prefill_scale
         # --cpu-scale: the server's CPU work this many times slower relative to the GPU (a faster GPU at the same load)
         self.cpu_scale = a.cpu_scale
@@ -133,55 +111,37 @@ class Model:
             pre = sum(k * self.prefill_token(c + k / 2) for kind, k, c in items if kind == "pre")
         return (self.decode(n_dec, att) if n_dec else self.idle_step) + pre
 
-    def recompute(self, cells, used):
-        return cells * self.prefill_token(used if self.shared else cells / 2)
-
     def save(self, cells, runs):
-        # a fresh pageable buffer (page faults), plus one copy call per run, per layer, for K and V
-        runs = 1 if self.gather else runs
+        # into a fresh pageable buffer (page faults), plus one copy call per run, per layer, for K and V
         t = cells * self.cell_bytes / self.save_bw + 2 * self.layers * runs * self.save_call
         return t if self.cpu_scale == 1 else t * self.cpu_scale
 
     def restore(self, cells, runs):
-        # restorebench: one tensor_set per destination run, per layer, for K and V, from the snapshot's buffer
-        runs = 1 if self.gather else runs
+        # restorebench: one tensor_set per destination run, per layer, for K and V, from the entry's buffer
         t = cells * self.cell_bytes / self.restore_bw + 2 * self.layers * runs * self.restore_call
         return t if self.cpu_scale == 1 else t * self.cpu_scale
 
 
 class Req:
-    def __init__(self, rid, arrival, prompt, gen, max_tokens, sess=None):
+    def __init__(self, rid, arrival, prompt, gen, sess=None):
         self.id = rid
         self.arrival = arrival
         self.prompt = prompt          # tokens sent (the whole conversation for an agent turn)
-        self.gen = gen                # tokens it will generate
-        self.max_tokens = max_tokens  # what the client allows; admission reservations use it
+        self.gen = gen                # tokens it will generate; no policy knows it
         self.sess = sess
         self.slot = None
-        self.state = "queued"         # queued, prefill, gen, suspended, dropped, done, failed
+        self.state = "queued"         # queued, prefill, gen, evicted, done, failed
         self.done_prompt = 0
         self.done_gen = 0
-        self.recompute = 0            # tokens to evaluate again after a drop
-        self.seq = 0                  # admission order
+        self.recompute = 0            # tokens to evaluate again after an eviction
+        self.next_work = 1            # tokens of the step it was evicted from
         self.t_first = None
         self.t_last = None
         self.t_end = None
-        self.resume_state = None
-        self.next_work = 1
-        self.snap = None              # its protected cache entry while suspended
-        self.t_susp = None
-        self.n_susp = 0
-        self.restored_step = -(1 << 30)
-        self.trim_since = None
-        self.paused = False           # v3-wm: kept out of the batch with its KV resident
+        self.t_evicted = None
+        self.n_evicted = 0
+        self.paused = False           # watermark-pause: kept out of the batch with its KV resident
         self.t_paused = None
-        self.t_paused_step = None
-        self.wait_since = arrival     # start of the current wait without progress (None while progressing)
-        self.longest_wait = 0.0       # longest such wait so far: what a --max-wait budget would be checked against
-        self.wait_since_step = None   # the same wait in server steps, from when it reaches the queue
-        self.longest_wait_steps = 0
-        self.t_susp_step = None
-        self.evicted_steps = 0        # steps spent evicted, over all its evictions
         self.overtaken = 0            # times a younger queued request started ahead of it
 
     def prompt_left(self):
@@ -199,8 +159,9 @@ class Slot:
 
 
 class Entry:
-    def __init__(self, kind, key, cells, runs, nbytes):
-        self.kind = kind    # "reuse": a saved conversation; "prot": a suspended request's snapshot
+    """A conversation saved in the RAM prompt cache."""
+
+    def __init__(self, key, cells, runs, nbytes):
         self.key = key
         self.cells = cells
         self.runs = runs
@@ -209,7 +170,7 @@ class Entry:
 
 
 class Cache:
-    """The RAM prompt cache: FIFO, a byte limit (0 = none); making room evicts reusable entries, oldest first."""
+    """The RAM prompt cache: FIFO, a byte limit (0 = none); making room evicts entries, oldest first."""
 
     def __init__(self, limit, enabled=True):
         self.limit = limit
@@ -229,7 +190,7 @@ class Cache:
         self.size -= e.bytes
 
     def find(self, key):
-        return next((e for e in self.entries if e.kind == "reuse" and e.key == key), None)
+        return next((e for e in self.entries if e.key == key), None)
 
     def room(self):
         if not self.enabled:
@@ -240,7 +201,7 @@ class Cache:
         if not self.enabled or (self.limit and nbytes > self.limit):
             return False
         while self.limit and self.size + nbytes > self.limit:
-            e = next((e for e in self.entries if e.kind == "reuse" and not e.pinned), None)
+            e = next((e for e in self.entries if not e.pinned), None)
             if e is None:
                 return False
             self.remove(e)
@@ -251,7 +212,6 @@ class Cache:
 class Batch:
     def __init__(self):
         self.items = []     # [req, tokens, "gen" or "pre"]
-        self.trimmed = set()
 
     def tokens(self):
         return sum(it[1] for it in self.items)
@@ -283,20 +243,17 @@ class Sim:
         self.cache = Cache(int(max(a.cache_ram, 0) * GIB), enabled=a.cache_ram != 0)
         self.queue = deque()
         self.events = []
-        self.waiters = deque()
-        self.deferred = deque()   # llama-server's deferred tasks, for policies that use it (v3-wm)
-        self.promise = None
-        self.seq = itertools.count(1)
+        self.evicted = deque()    # evicted requests waiting to resume (admit-evict)
+        self.deferred = deque()   # llama-server's deferred tasks (watermark-pause)
         self.ev_seq = itertools.count()
         self.reqs = []
         self.gaps = []
-        self.waits = []
+        self.waits = []           # each wait of an evicted or paused request until it runs again
         self.stuck = 0
-        self.out_avg = a.out_estimate   # moving average of completed outputs, for hybrid admission
-        self.st = dict.fromkeys(["copy_idle", "copy_load", "copy_swap", "copy_restore", "step_s"], 0.0)
-        self.st.update(dict.fromkeys(["steps", "episodes", "victims", "drops", "tok_recompute", "trimmed",
-                                      "fail_all", "failed_one", "timeouts", "tok_gen", "tok_prompt", "idle_saves",
-                                      "idle_purges", "loads", "load_misses", "stuck_fails", "pauses"], 0))
+        self.st = dict.fromkeys(["copy_idle", "copy_load", "step_s"], 0.0)
+        self.st.update(dict.fromkeys(["steps", "episodes", "evictions", "tok_recompute", "trimmed", "fail_all",
+                                      "timeouts", "tok_gen", "tok_prompt", "idle_saves", "idle_purges", "loads",
+                                      "load_misses", "stuck_fails", "pauses"], 0))
 
     def free(self):
         return self.pool - self.used
@@ -324,12 +281,8 @@ class Sim:
         s.cells = s.runs = 0
         s.owner = None
 
-    def placed_runs(self, e):
-        # where a loaded or restored state lands: as scattered as it was saved, or in one free stretch
-        return e.runs if self.a.restore_layout == "same" else 1
-
     def save_idle(self, s):
-        """prompt_save(): an ordinary entry, unless the cache holds this conversation already or can't make room."""
+        """prompt_save(): unless the cache holds this conversation already or can't make room."""
         old = self.cache.find(s.owner)
         if old is not None:
             if old.cells >= s.cells:
@@ -338,7 +291,7 @@ class Sim:
         nbytes = s.cells * self.m.cell_bytes
         if not self.cache.make_room(nbytes):
             return False
-        self.cache.add(Entry("reuse", s.owner, s.cells, s.runs, nbytes))
+        self.cache.add(Entry(s.owner, s.cells, s.runs, nbytes))
         self.copy(self.m.save(s.cells, s.runs), "copy_idle")
         self.st["idle_saves"] += 1
         return True
@@ -366,18 +319,15 @@ class Sim:
 
     def start(self, r, s):
         key = self.key(r)
-        # get_available_slot(): no cache save or load while a restored request waits for its promised step
-        update_cache = self.promise is None
         if s.cells and s.owner != key:
-            if update_cache:
-                self.save_idle(s)
+            self.save_idle(s)
             self.clear(s)
         s.req = r
         if self.a.idle_before_load and self.a.cache_idle_slots:
             # the --cache-idle-slots pass ahead of the load instead of after it, so the load finds the cells. The entry
             # to load is pinned, or saving the idle slots could evict it, and its bytes count as already handed back
             # (as when the load comes first), so the cache briefly holds one entry over its limit
-            pin = self.cache.find(key) if not s.cells and update_cache else None
+            pin = self.cache.find(key) if not s.cells else None
             if pin is not None:
                 pin.pinned = True
                 self.cache.size -= pin.bytes
@@ -389,12 +339,12 @@ class Sim:
                 self.cache.size += pin.bytes
         if s.cells:
             r.done_prompt = min(s.cells, r.prompt - 1)
-        elif update_cache:
+        else:
             e = self.cache.find(key)
             if e is not None and e.cells <= self.free():
                 self.cache.remove(e)
                 self.copy(self.m.restore(e.cells, e.runs), "copy_load")
-                s.cells, s.runs = e.cells, self.placed_runs(e)
+                s.cells, s.runs = e.cells, e.runs
                 self.used += e.cells
                 r.done_prompt = min(e.cells, r.prompt - 1)
                 self.st["loads"] += 1
@@ -406,16 +356,12 @@ class Sim:
             s.cells = r.done_prompt
         s.owner, r.slot = key, s
         r.state = "prefill"
-        r.seq = next(self.seq)
         if self.a.cache_idle_slots and not self.a.idle_before_load:
             for o in self.idle():
                 self.save_idle(o)
                 self.clear(o)
 
     def finish(self, r, state):
-        if state == "done":
-            self.out_avg += 0.1 * (r.gen - self.out_avg)
-        self.progress(r)   # a request that ends while waiting: its wait counts too
         r.state = state
         r.t_end = self.t
         s = r.slot
@@ -425,110 +371,44 @@ class Sim:
             if state != "done":
                 self.clear(s)
             self.policy.on_release(self, r)
-        if r.snap is not None:
-            self.cache.remove(r.snap)
-            r.snap = None
-        if r in self.waiters:
-            self.waiters.remove(r)
-        if self.promise is not None and self.promise[0] is r:
-            self.promise = None
+        if r in self.evicted:
+            self.evicted.remove(r)
         r.slot = None
         self.wl.on_end(self, r)
 
     def fail_all(self, b):
-        """Master's last resort: every processing request gets an error, suspended ones included."""
+        """Master's last resort: every processing request gets an error, paused and evicted ones included."""
         for s in self.slots:
             if s.req is not None:
                 self.finish(s.req, "failed")
         b.items = []
         self.st["fail_all"] += 1
 
-    # suspension
+    # eviction
 
-    def reserve(self, r):
-        """prepare_suspend_slot(): a protected entry (evicting reusable ones if needed) and the copy into it."""
-        s = r.slot
-        nbytes = s.cells * self.m.cell_bytes
-        if not self.cache.make_room(nbytes):
-            return None
-        e = Entry("prot", r.id, s.cells, s.runs, nbytes)
-        self.cache.add(e)
-        self.copy(self.m.save(s.cells, s.runs), "copy_swap")
-        return e
-
-    def clear_cells(self, s):
-        self.used -= s.cells
-        s.cells = s.runs = 0
-
-    def suspend(self, r, e, b, next_work=None):
-        """commit_prepared_suspension(): take its work out of the batch, free its cells, wait for a restore."""
-        k = b.remove(r)
-        r.next_work = max(1, k) if next_work is None else next_work
-        r.resume_state, r.state = r.state, "suspended"
-        r.snap = e
-        r.t_susp = self.t
-        r.t_susp_step = self.step_no
-        r.n_susp += 1
-        if r.wait_since is None:
-            r.wait_since = self.t
-            r.wait_since_step = self.step_no
-        self.clear_cells(r.slot)
-        self.waiters.append(r)
-        self.st["victims"] += 1
-
-    def restore(self, r):
-        e, r.snap = r.snap, None
-        self.cache.remove(e)
-        self.copy(self.m.restore(e.cells, e.runs), "copy_restore")
-        s = r.slot
-        s.cells, s.runs = e.cells, self.placed_runs(e)
-        self.used += e.cells
-        r.state = r.resume_state
-        r.restored_step = self.step_no
-        self.waits.append(self.t - r.t_susp)
-        r.evicted_steps += self.step_no - r.t_susp_step
-        self.promise = (r, r.next_work)
-
-    def drop(self, r, b, front=False):
-        """Discard its KV; it keeps its tokens and re-evaluates them when it resumes."""
+    def evict(self, r, b):
+        """Free its KV; it keeps its slot and its tokens, and evaluates them again when it resumes."""
         k = b.remove(r)
         r.next_work = max(1, k)
         r.recompute += r.slot.cells
-        r.resume_state, r.state = r.state, "dropped"
-        r.t_susp = self.t
-        r.t_susp_step = self.step_no
-        r.n_susp += 1
-        if r.wait_since is None:
-            r.wait_since = self.t
-            r.wait_since_step = self.step_no
-        if r.paused:   # evicted while paused: the pause ends here, its wait goes on
-            r.evicted_steps += self.step_no - r.t_paused_step
-            r.paused, r.t_paused = False, None
-        self.clear_cells(r.slot)
-        (self.waiters.appendleft if front else self.waiters.append)(r)
-        self.st["drops"] += 1
+        r.state = "evicted"
+        r.t_evicted = self.t
+        r.n_evicted += 1
+        self.used -= r.slot.cells
+        r.slot.cells = r.slot.runs = 0
+        self.evicted.append(r)
+        self.st["evictions"] += 1
 
-    def resume_dropped(self, r, newest):
+    def resume(self, r):
+        """Its replay runs as prompt chunks, then its pending token."""
+        self.evicted.remove(r)
         r.state = "prefill"
-        r.restored_step = self.step_no
-        self.waits.append(self.t - r.t_susp)
-        r.evicted_steps += self.step_no - r.t_susp_step
-        if newest:
-            r.seq = next(self.seq)
+        self.waits.append(self.t - r.t_evicted)
 
     # steps
 
     def build_batch(self):
         b = Batch()
-        if self.promise is not None:
-            r, cells = self.promise
-            if r.state == "gen":
-                b.items.append([r, 1, "gen"])
-                return b
-            if r.state == "prefill":
-                b.items.append([r, min(self.a.n_batch, cells, r.prompt_left()), "pre"])
-                return b
-            self.promise = None
         for s in self.slots:
             if s.req is not None and s.req.state == "gen" and not s.req.paused:
                 b.items.append([s.req, 1, "gen"])
@@ -559,7 +439,6 @@ class Sim:
         self.t += dt
         self.st["steps"] += 1
         self.st["step_s"] += dt
-        promised = self.promise is not None and any(it[0] is self.promise[0] for it in b.items)
         for r, k, kind in b.items:
             s = r.slot
             s.cells += k
@@ -571,22 +450,15 @@ class Sim:
                 r.done_prompt += k - x
                 self.st["tok_prompt"] += k
                 self.st["tok_recompute"] += x
-                if k > x:
-                    self.progress(r)        # new prompt tokens; a replay alone is not progress
-                if r not in b.trimmed:
-                    r.trim_since = None
                 if r.prompt_left() == 0:
                     if r.done_gen == 0:
                         self.token(r)       # the first token is sampled at the end of the prompt
                     else:
-                        r.state = "gen"     # back from a drop: the pending token goes in next step
+                        r.state = "gen"     # back from an eviction: the pending token goes in next step
             else:
                 if len(b.items) > 1:
                     s.runs += 1             # cells of concurrent requests interleave
-                self.progress(r)
                 self.token(r)
-        if promised:
-            self.promise = None
         if self.check:
             self.verify()
 
@@ -598,45 +470,18 @@ class Sim:
         for s in self.slots:
             if s.req is not None:
                 assert s.req.slot is s, "slot link"
-                if s.req.state in ("suspended", "dropped"):
-                    assert s.cells == 0, "a waiting request holds cells"
-
-    def progress(self, r):
-        if r.wait_since is not None:
-            r.longest_wait = max(r.longest_wait, self.t - r.wait_since)
-            r.wait_since = None
-        if r.wait_since_step is not None:
-            r.longest_wait_steps = max(r.longest_wait_steps, self.step_no - r.wait_since_step)
-            r.wait_since_step = None
-
-    def waiting(self):
-        """Requests in a wait without progress: queued, admitted but not started, or evicted."""
-        return [r for r in itertools.chain(self.queue, self.deferred, (s.req for s in self.slots if s.req is not None))
-                if r.wait_since is not None]
-
-    def expire_waits(self):
-        # --max-wait: a request-local error once a continuous wait without progress exceeds the budget
-        for r in self.waiting():
-            if self.t - r.wait_since > self.a.max_wait:
-                if r in self.queue:
-                    self.queue.remove(r)
-                if r in self.deferred:
-                    self.deferred.remove(r)
-                self.st["timeouts"] += 1
-                self.finish(r, "failed")
+                if s.req.state == "evicted":
+                    assert s.cells == 0, "an evicted request holds cells"
 
     def idle_advance(self):
-        nxt = self.events[0][0] if self.events else math.inf
-        if self.a.max_wait:
-            nxt = min([nxt] + [r.wait_since + self.a.max_wait + 1e-6 for r in self.waiting()])
-        if nxt < math.inf:
-            self.t = max(self.t, nxt)
+        if self.events:
+            self.t = max(self.t, self.events[0][0])
             return True
-        if not (self.queue or self.waiters or self.deferred):
+        if not (self.queue or self.evicted or self.deferred):
             return False
         self.stuck += 1
         if self.stuck > 2:   # nothing can move: fail the oldest blocked request
-            r = self.waiters[0] if self.waiters else self.queue.popleft() if self.queue else self.deferred.popleft()
+            r = self.evicted[0] if self.evicted else self.queue.popleft() if self.queue else self.deferred.popleft()
             self.finish(r, "failed")
             self.st["stuck_fails"] += 1
             self.stuck = 0
@@ -649,13 +494,9 @@ class Sim:
             if self.a.wall_limit and self.step_no % 4096 == 0 and time.monotonic() - t_wall > self.a.wall_limit:
                 raise TimeoutError(f"over {self.a.wall_limit} s of wall time at simulated {self.t:.0f} s")
             while self.events and self.events[0][0] <= self.t:
-                r = heapq.heappop(self.events)[2]
-                r.wait_since_step = self.step_no
-                self.queue.append(r)
-            if self.a.max_wait:
-                self.expire_waits()
+                self.queue.append(heapq.heappop(self.events)[2])
             self.launch()
-            self.policy.restore(self)
+            self.policy.before_step(self)
             b = self.build_batch()
             if b.items and b.tokens() > self.free():
                 self.policy.pressure(self, b)
@@ -678,651 +519,23 @@ class Policy:
     def __init__(self, a):
         self.a = a
 
-    def can_launch(self, sim, r):
-        return True
-
     def next_admission(self, sim):
-        """The queued request to start next, or None: the oldest one, if it may start."""
-        r = sim.queue[0]
-        return r if self.can_launch(sim, r) else None
+        """The queued request to start next, or None. llama-server starts the oldest."""
+        return sim.queue[0]
 
     def prefill_order(self, sim):
         return sim.slots   # llama-server fills the batch's prompt chunks in slot order
 
-    def restore(self, sim):
+    def before_step(self, sim):
         pass
 
     def pressure(self, sim, b):
+        """The step's tokens don't fit in the free cells."""
         pass
 
     def on_release(self, sim, r):
         """A request that held a slot has finished or failed."""
         pass
-
-
-class Fail(Policy):
-    name = "fail"
-
-    def pressure(self, sim, b):
-        # try_clear_idle_slots(), then the "Context size has been exceeded" path
-        for s in sim.idle():
-            if b.tokens() <= sim.free():
-                return
-            sim.clear(s)
-            sim.st["idle_purges"] += 1
-
-
-class Largest(Policy):
-    name = "largest"
-
-    @staticmethod
-    def reclaim_idle(sim):
-        # try_reclaim_idle_slot(): the first idle slot by id, saved as an ordinary entry, then cleared
-        idle = sim.idle()
-        if not idle:
-            return False
-        sim.save_idle(idle[0])
-        sim.clear(idle[0])
-        return True
-
-    def restore(self, sim):
-        # try_restore_pressure_waiter(): FIFO, the first whose snapshot plus next work fits; one per step
-        if sim.promise is not None:
-            return
-        for r in list(sim.waiters):
-            need = r.snap.cells + r.next_work
-            if need > sim.pool:
-                sim.finish(r, "failed")
-                continue
-            while need > sim.free() and self.reclaim_idle(sim):
-                pass
-            if need <= sim.free():
-                sim.waiters.remove(r)
-                sim.restore(r)
-                return
-
-    def pick(self, sim, b, deficit):
-        owners = b.owners()
-        cands = sorted((r for r in sim.running() if r.slot.cells), key=lambda r: (-r.slot.cells, r.slot.id))
-        if cands and cands[0].slot.cells >= deficit and (cands[0] not in owners or len(owners) > 1):
-            return [cands[0]]
-        sel, planned, n_own = [], 0, 0
-        for r in cands:
-            if r in owners and n_own + 1 >= len(owners):
-                continue
-            sel.append(r)
-            planned += r.slot.cells
-            n_own += r in owners
-            if planned >= deficit:
-                return sel
-        return None
-
-    def pressure(self, sim, b):
-        while b.tokens() > sim.free() and self.reclaim_idle(sim):
-            pass
-        if b.tokens() <= sim.free():
-            return
-        sel = self.pick(sim, b, b.tokens() - sim.free())
-        if not sel:
-            return
-        prepared = []
-        for r in sel:
-            e = sim.reserve(r)
-            if e is None:
-                # the episode is dropped; master's path then errors everyone, the waiting victims included
-                for _, pe in prepared:
-                    sim.cache.remove(pe)
-                return
-            prepared.append((r, e))
-        for r, e in prepared:
-            sim.suspend(r, e, b)
-        sim.st["episodes"] += 1
-
-
-class Bestfit(Largest):
-    name = "bestfit"
-
-    def pick(self, sim, b, deficit):
-        owners = b.owners()
-        cands = [r for r in sim.running() if r.slot.cells]
-        cost = {r: sim.m.save(r.slot.cells, r.slot.runs) + sim.m.restore(r.slot.cells, r.slot.runs) for r in cands}
-        best = None
-        for n in range(1, min(3, len(cands)) + 1):
-            for sel in itertools.combinations(cands, n):
-                if sum(r.slot.cells for r in sel) < deficit or owners <= set(sel):
-                    continue
-                c = sum(cost[r] for r in sel)
-                if best is None or c < best[0]:
-                    best = (c, list(sel))
-        if best is not None:
-            return best[1]
-        sel, planned = [], 0
-        for r in sorted(cands, key=lambda r: cost[r] / r.slot.cells):
-            if owners <= set(sel + [r]):
-                continue
-            sel.append(r)
-            planned += r.slot.cells
-            if planned >= deficit:
-                return sel
-        return None
-
-
-class Tiered(Policy):
-    name = "tiered"
-    allow_swap = True
-
-    def can_launch(self, sim, r):
-        return not sim.waiters or sim.t - sim.waiters[0].t_susp <= self.a.age_max
-
-    @staticmethod
-    def reclaim_idle(sim):
-        idle = sim.idle()
-        if not idle:
-            return False
-        s = min(idle, key=lambda s: s.t_used)
-        if s.cells * sim.m.cell_bytes <= sim.cache.room():
-            sim.save_idle(s)
-        else:
-            sim.st["idle_purges"] += 1
-        sim.clear(s)
-        return True
-
-    def restore(self, sim):
-        if sim.promise is not None:
-            return
-        n_gen = sum(1 for x in sim.running() if x.state == "gen")
-        for r in list(sim.waiters):
-            need = (r.snap.cells if r.state == "suspended" else r.recompute) + r.next_work
-            if need > sim.pool:
-                sim.finish(r, "failed")
-                continue
-            # come back only with room to stay for a while, unless it has waited too long already
-            if sim.t - r.t_susp <= self.a.age_max:
-                need = min(sim.pool, need + self.a.restore_headroom * n_gen)
-            while need > sim.free() and self.reclaim_idle(sim):
-                pass
-            if need <= sim.free():
-                sim.waiters.remove(r)
-                if r.state == "suspended":
-                    sim.restore(r)
-                else:
-                    sim.resume_dropped(r, newest=False)
-                return
-
-    def pressure(self, sim, b):
-        # 1. trim prompt chunks, newest-admitted request first
-        for it in sorted((it for it in b.items if it[2] == "pre"), key=lambda it: -it[0].seq):
-            over = b.tokens() - sim.free()
-            if over <= 0:
-                break
-            r = it[0]
-            if r.trim_since is not None and sim.t - r.trim_since > self.a.trim_max:
-                continue
-            cut = min(it[1], over, b.tokens() - 1)
-            if cut > 0:
-                it[1] -= cut
-                b.trimmed.add(r)
-                sim.st["trimmed"] += cut
-                if r.trim_since is None:
-                    r.trim_since = sim.t
-        b.items = [it for it in b.items if it[1] > 0]
-        # 2. idle slots, least recently used first
-        while b.tokens() > sim.free() and self.reclaim_idle(sim):
-            pass
-        if b.tokens() <= sim.free():
-            return
-        # 3-4. the cheapest set of swaps and recomputes; a request just restored only if nothing else covers it
-        if self.evict(sim, b, self.a.min_resident) or self.evict(sim, b, 0):
-            sim.st["episodes"] += 1
-            return
-        # 5. fail one request at a time, the newest; never a waiting victim
-        while b.tokens() > sim.free():
-            owners = b.owners()
-            cands = [r for r in sim.running() if r.slot.cells or r in owners]
-            if not cands:
-                return
-            r = max(cands, key=lambda r: r.seq)
-            b.remove(r)
-            sim.finish(r, "failed")
-            sim.st["failed_one"] += 1
-
-    def victim_pool(self, sim, cands):
-        return cands
-
-    def evict(self, sim, b, min_resident):
-        a, m = self.a, sim.m
-        deficit = b.tokens() - sim.free()
-        owners = b.owners()
-        n_dec = sum(1 for it in b.items if it[2] == "gen")
-        cands = [r for r in sim.running() if r.slot.cells and sim.step_no - r.restored_step >= min_resident]
-        cands = self.victim_pool(sim, cands)
-        if not cands:
-            return False
-        per_tok = m.prefill_token(sim.used)
-        promise_step = m.decode(1, sim.used)
-        info = {}
-        for r in cands:
-            c, runs = r.slot.cells, r.slot.runs
-            swap = m.save(c, runs) + m.restore(c, runs) + promise_step if self.allow_swap else math.inf
-            drop = m.recompute(c, sim.used) if a.recompute else math.inf
-            info[r] = (c + b.work(r), swap, drop, c * m.cell_bytes)
-        room = sim.cache.room()
-        if a.mem_available:
-            room = min(room, a.mem_available * GIB - sim.cache.size)
-        evictable = [(e.bytes, a.p_hit * e.cells * per_tok) for e in sim.cache.entries if e.kind == "reuse"]
-
-        def ram_cost(nbytes):   # expected re-prefill of the reusable entries evicted to fit nbytes; None if it can't
-            need, c = nbytes - room, 0.0
-            for eb, ec in evictable:
-                if need <= 0:
-                    break
-                need -= eb
-                c += ec
-            return c if need <= 0 else None
-
-        def evaluate(sel):
-            benefit = sum(info[r][0] for r in sel)
-            swaps, nbytes, cost = [], 0, 0.0
-            for r in sorted(sel, key=lambda r: info[r][1] - info[r][2]):
-                _, swap, drop, nb = info[r]
-                extra = ram_cost(nbytes + nb)
-                if extra is not None and swap + extra - (ram_cost(nbytes) or 0.0) < drop:
-                    swaps.append(r)
-                    nbytes += nb
-                elif drop == math.inf:
-                    return None
-            cost = sum(info[r][1] for r in swaps) + sum(info[r][2] for r in sel if r not in swaps)
-            return benefit, cost + (ram_cost(nbytes) or 0.0), swaps
-
-        best = None
-        for target in (deficit + a.headroom * n_dec, deficit):
-            for n in range(1, min(3, len(cands)) + 1):
-                for sel in itertools.combinations(cands, n):
-                    if owners <= set(sel):
-                        continue
-                    ev = evaluate(sel)
-                    if ev is not None and ev[0] >= target and (best is None or ev[1] < best[1]):
-                        best = (sel, ev[1], ev[2])
-            if best is None:   # bigger sets: cheapest per cell first
-                sel = []
-                for r in sorted(cands, key=lambda r: min(info[r][1], info[r][2]) / info[r][0]):
-                    if owners <= set(sel + [r]):
-                        continue
-                    sel.append(r)
-                    ev = evaluate(sel)
-                    if ev is not None and ev[0] >= target:
-                        best = (sel, ev[1], ev[2])
-                        break
-            if best is not None:
-                break
-        if best is None:
-            return False
-        sel, _, swaps = best
-        for r in sel:
-            e = sim.reserve(r) if r in swaps else None
-            if e is not None:
-                sim.suspend(r, e, b, next_work=1)
-            elif a.recompute:
-                sim.drop(r, b)
-        return b.tokens() <= sim.free()
-
-
-class Hybrid(Tiered):
-    """Optimistic admission: start a task if every request's prompt plus the output we expect fits (a multiple of
-    the recent average, not max_tokens); tiered handles the requests that outgrow the guess."""
-    name = "hybrid"
-
-    def can_launch(self, sim, r):
-        return super().can_launch(sim, r) and admits(sim, self.a, r)
-
-
-def admits(sim, a, r):
-    """Optimistic admission: every running or waiting request's prompt plus its expected output, and the new one's."""
-    run = sim.running()
-    est = min(a.max_tokens, a.out_margin * sim.out_avg)
-    held = sum(x.prompt + max(est, x.done_gen + 1) for x in itertools.chain(run, sim.waiters))
-    return not run or held + r.prompt + est <= sim.pool
-
-
-class BestfitDrop(Bestfit):
-    """bestfit, but victims whose snapshots do not fit in RAM are dropped and recomputed later, instead of the
-    episode falling back to master's path."""
-    name = "bestfit-d"
-
-    def restore(self, sim):
-        if sim.promise is not None:
-            return
-        for r in list(sim.waiters):
-            need = (r.snap.cells if r.state == "suspended" else r.recompute) + r.next_work
-            if need > sim.pool:
-                sim.finish(r, "failed")
-                continue
-            while need > sim.free() and self.reclaim_idle(sim):
-                pass
-            if need <= sim.free():
-                sim.waiters.remove(r)
-                if r.state == "suspended":
-                    sim.restore(r)
-                else:
-                    sim.resume_dropped(r, newest=False)
-                return
-
-    def pressure(self, sim, b):
-        while b.tokens() > sim.free() and self.reclaim_idle(sim):
-            pass
-        if b.tokens() <= sim.free():
-            return
-        sel = self.pick(sim, b, b.tokens() - sim.free())
-        if not sel:
-            return
-        prepared = []
-        for r in sel:
-            e = sim.reserve(r)
-            if e is None:
-                break
-            prepared.append((r, e))
-        for r, e in prepared:
-            sim.suspend(r, e, b)
-        for r in sel[len(prepared):]:
-            sim.drop(r, b)
-        sim.st["episodes"] += 1
-
-
-class HybridBestfit(BestfitDrop):
-    """hybrid's admission, with bestfit-d handling the requests that outgrow the guess."""
-    name = "hybrid-b"
-
-    def can_launch(self, sim, r):
-        if sim.waiters and sim.t - sim.waiters[0].t_susp > self.a.age_max:
-            return False
-        return admits(sim, self.a, r)
-
-
-class HybridFail(Hybrid):
-    """hybrid's admission alone: an overflow takes master's path (purge idle slots, then error every request)."""
-    name = "hybrid-f"
-
-    def restore(self, sim):
-        pass
-
-    def pressure(self, sim, b):
-        Fail.pressure(self, sim, b)
-
-
-class HybridRecompute(Hybrid):
-    """hybrid's admission with recompute only: overflow victims are dropped, nothing is kept in RAM."""
-    name = "hybrid-r"
-    allow_swap = False
-
-
-class HybridOverrun(Hybrid):
-    """hybrid, but the victims are the requests that outgrew their reservation, if any (largest overrun first);
-    the cost function still picks among them and decides swap or recompute."""
-    name = "hybrid-o"
-
-    def victim_pool(self, sim, cands):
-        est = min(self.a.max_tokens, self.a.out_margin * sim.out_avg)
-        over = [r for r in cands if r.done_gen > est]
-        return over or cands
-
-
-class V2(Policy):
-    """llama-kv-swap-mvp-v2 as its specs describe it: admit on known work (the full prompt plus the next step, nothing
-    for future output); on overflow reclaim idle slots, then drop the requests with the fewest retained tokens until the
-    step fits and recompute them later; resume the oldest dropped request whose replay, next work and the shared guard
-    (one n_batch) fit; no new admissions while one waits."""
-    name = "v2-k"
-    guard = False   # admission also needs the shared guard (v2's guarded fit)
-    margin = 0.0    # reserve this multiple of the average output, as hybrid does (0 = v2)
-
-    def can_launch(self, sim, r):
-        if sim.waiters:
-            return False
-        run = sim.running()
-        if not run:
-            return True
-        est = min(self.a.max_tokens, self.margin * sim.out_avg)
-        held = sum(x.prompt + max(est, x.done_gen + 1) for x in run)
-        return held + r.prompt + max(est, 1) + (self.a.n_batch if self.guard else 0) <= sim.pool
-
-    def restore(self, sim):
-        for r in list(sim.waiters):
-            base = r.recompute + r.next_work
-            if base > sim.pool:
-                sim.finish(r, "failed")
-                continue
-            need = min(sim.pool, base + self.a.n_batch)
-            while need > sim.free() and Tiered.reclaim_idle(sim):
-                pass
-            if need <= sim.free():
-                sim.waiters.remove(r)
-                sim.resume_dropped(r, newest=False)
-                return
-
-    def pressure(self, sim, b):
-        while b.tokens() > sim.free() and Tiered.reclaim_idle(sim):
-            pass
-        dropped = False
-        while b.tokens() > sim.free():
-            owners = b.owners()
-            cands = [r for r in sim.running() if r.slot.cells and not (r in owners and len(owners) == 1)]
-            if not cands:
-                break
-            sim.drop(min(cands, key=lambda r: (r.slot.cells, r.slot.id)), b)
-            dropped = True
-        sim.st["episodes"] += dropped
-
-
-class V2Guard(V2):
-    name = "v2-g"
-    guard = True
-
-
-class V2Margin1(V2):
-    name = "v2-m1"
-    margin = 1.0
-
-
-class V2Margin2(V2):
-    name = "v2-m2"
-    margin = 2.0
-
-
-class ByArrival:
-    """Prompt chunks filled oldest arrival first (the order of llama-server's task ids), so a newcomer's chunk never
-    takes the room an older request's next step needs."""
-
-    @staticmethod
-    def age(r):
-        return r.arrival, r.id
-
-    def prefill_order(self, sim):
-        return sorted(sim.slots, key=lambda s: self.age(s.req) if s.req is not None else (math.inf, 0))
-
-
-class V2Victim(ByArrival, V2Guard):
-    """v2-g's admission with the victim rule left to subclasses; this one keeps v2's fewest retained tokens. The rest
-    goes by arrival: prompt chunks oldest first, and the oldest evicted request resumes first (later ones wait for it).
-    A request with nothing resident yet is not evicted: its prompt chunk waits a step."""
-    name = "v2-few"
-
-    def pick(self, sim, cands):
-        return min(cands, key=lambda r: (r.slot.cells, self.age(r)))
-
-    def room(self, sim):
-        """Free cells required beyond the replay and the next step before an evicted request resumes."""
-        return int(self.a.resume_room * self.a.n_batch)
-
-    def restore(self, sim):
-        if not sim.waiters:
-            return
-        r = min(sim.waiters, key=self.age)
-        base = r.recompute + r.next_work
-        if base > sim.pool:
-            sim.finish(r, "failed")
-            return
-        need = min(sim.pool, base + self.room(sim))
-        while need > sim.free() and Tiered.reclaim_idle(sim):
-            pass
-        if need <= sim.free():
-            sim.waiters.remove(r)
-            sim.resume_dropped(r, newest=False)
-
-    def pressure(self, sim, b):
-        while b.tokens() > sim.free() and Tiered.reclaim_idle(sim):
-            pass
-        dropped = False
-        while b.tokens() > sim.free():
-            owners = b.owners()
-            cands = [r for r in sim.running()
-                     if (r.slot.cells or r in owners) and not (r in owners and len(owners) == 1)]
-            if not cands:
-                break
-            r = self.pick(sim, cands)
-            if r.slot.cells:
-                sim.drop(r, b)
-                dropped = True
-            else:
-                b.remove(r)   # nothing resident yet: its prompt chunk waits for a later step
-        sim.st["episodes"] += dropped
-
-
-class V2Newest(V2Victim):
-    """The newest arrival: nobody starves, since every request ends up the oldest."""
-    name = "v2-new"
-
-    def pick(self, sim, cands):
-        return max(cands, key=self.age)
-
-
-class V2SpareOldest(V2Victim):
-    """Fewest retained tokens, but never the oldest running request: as starvation-free as newest-first, since the
-    oldest always finishes and every request ends up the oldest."""
-    name = "v2-old"
-
-    def pick(self, sim, cands):
-        oldest = min(sim.running(), key=self.age)
-        return super().pick(sim, [r for r in cands if r is not oldest] or cands)
-
-
-class V2Capped(V2Victim):
-    """Fewest retained tokens among requests evicted fewer than --evict-cap times; once all have been, the newest."""
-    name = "v2-cap"
-
-    def pick(self, sim, cands):
-        fresh = [r for r in cands if r.n_susp < self.a.evict_cap]
-        return super().pick(sim, fresh) if fresh else max(cands, key=self.age)
-
-
-class Proposal(V2SpareOldest):
-    """v2-old with ties going to the newer request."""
-    name = "prop"
-
-    @staticmethod
-    def fewest(cands):
-        return min(cands, key=lambda r: (r.slot.cells, -r.arrival, -r.id))
-
-    def pick(self, sim, cands):
-        oldest = min(sim.running(), key=self.age)
-        return self.fewest([r for r in cands if r is not oldest] or cands)
-
-
-class ProposalFeasible(Proposal):
-    """prop, resuming the oldest evicted request that fits instead of waiting until the oldest fits (v2's ADM-3)."""
-    name = "prop-ff"
-
-    def restore(self, sim):
-        for r in sorted(sim.waiters, key=self.age):
-            base = r.recompute + r.next_work
-            if base > sim.pool:
-                sim.finish(r, "failed")
-                continue
-            need = min(sim.pool, base + self.room(sim))
-            while need > sim.free() and Tiered.reclaim_idle(sim):
-                pass
-            if need <= sim.free():
-                sim.waiters.remove(r)
-                sim.resume_dropped(r, newest=False)
-                return
-
-
-class ProposalCapped(Proposal):
-    """prop among requests evicted fewer than --evict-cap times; once all have been, prop among all."""
-    name = "prop-cap"
-
-    def pick(self, sim, cands):
-        oldest = min(sim.running(), key=self.age)
-        cands = [r for r in cands if r is not oldest] or cands
-        return self.fewest([r for r in cands if r.n_susp < self.a.evict_cap] or cands)
-
-
-def admission_budget(sim, a):
-    """Prompt tokens a new request may bring: v2-g's check (known work plus one n_batch of shared guard)."""
-    return sim.pool - sum(x.prompt + x.done_gen + 1 for x in sim.running()) - 1 - a.n_batch
-
-
-class Final(Proposal):
-    """The agreed design: start the oldest queued request that fits (v2's order), but once the oldest has been
-    overtaken --overtake-cap times (0: the number of slots), only it may start; none while an evicted request waits.
-    prop's eviction; the oldest evicted request resumes once its replay, its next step and --resume-frac of the pool
-    are free."""
-    name = "proposal"
-    capped = True
-
-    def next_admission(self, sim):
-        if sim.waiters or all(s.req is not None for s in sim.slots):
-            return None
-        head = sim.queue[0]
-        if not sim.running():
-            return head
-        budget = admission_budget(sim, self.a)
-        if head.prompt <= budget:
-            return head
-        if self.capped and head.overtaken >= (self.a.overtake_cap or self.a.slots):
-            return None
-        r = next((q for q in sim.queue if q.prompt <= budget), None)
-        if r is not None:
-            head.overtaken += 1
-        return r
-
-    def room(self, sim):
-        return int(self.a.resume_frac * sim.pool)
-
-
-class FinalUncapped(Final):
-    name = "proposal-nocap"
-    capped = False
-
-
-class V2Literal(V2Guard):
-    """v2's specs read literally: start the oldest queued request that fits, with no cap, and keep admitting while an
-    evicted request waits (the oldest evicted one that fits gets the first chance to come back); resume the oldest
-    evicted request that fits, with one batch of slack."""
-    name = "v2-lit"
-
-    def next_admission(self, sim):
-        if all(s.req is not None for s in sim.slots):
-            return None
-        if sim.waiters:
-            self.restore(sim)
-        if not sim.running():
-            return sim.queue[0]
-        budget = admission_budget(sim, self.a)
-        return next((q for q in sim.queue if q.prompt <= budget), None)
-
-    def restore(self, sim):
-        for r in sorted(sim.waiters, key=ByArrival.age):
-            base = r.recompute + r.next_work
-            if base > sim.pool:
-                sim.finish(r, "failed")
-                continue
-            need = min(sim.pool, base + self.a.n_batch)
-            while need > sim.free() and Tiered.reclaim_idle(sim):
-                pass
-            if need <= sim.free():
-                sim.waiters.remove(r)
-                sim.resume_dropped(r, newest=False)
-                return
 
 
 def purge_idle(sim):
@@ -1357,24 +570,34 @@ def fit_or_fail(sim, b):
 
 
 class Master(Policy):
-    """fail, with llama-server's retry at half the batch size (fit_or_fail)."""
+    """llama-server today: fit_or_fail."""
     name = "master"
 
     def pressure(self, sim, b):
         fit_or_fail(sim, b)
 
 
-class Watermarks(ByArrival, Policy):
-    """llama-kv-swap-mvp-v3-clean (ced8d91dd), LLAMA_SERVER_KV_WATERMARKS=low,critical. Before each step, idle slots
-    are purged while at most --wm-low percent of the cells are free. At --wm-low percent free only the oldest half of
-    the running requests (rounded up) run, at --wm-critical percent only the oldest; paused requests keep their cells.
-    The level rises at once but falls only when a running request finishes. Pressure also holds admissions, which
-    reopen when a running request finishes with --wm-low percent free; a held request joins llama-server's deferred
-    queue, which hands back one request per released slot. A request paused for --wm-timeout seconds gets an error.
-    Prompt chunks go oldest first. No eviction: a step that doesn't fit takes master's path (fit_or_fail)."""
-    name = "v3-wm"
-    timeout = True   # --wm-timeout applies
-    purge = True     # idle slots are purged while at most --wm-low percent is free
+class ByArrival:
+    """Prompt chunks filled oldest arrival first (the order of llama-server's task ids), so a newcomer's chunk never
+    takes the room an older request's next step needs."""
+
+    @staticmethod
+    def age(r):
+        return r.arrival, r.id
+
+    def prefill_order(self, sim):
+        return sorted(sim.slots, key=lambda s: self.age(s.req) if s.req is not None else (math.inf, 0))
+
+
+class WatermarkPause(ByArrival, Policy):
+    """Pausing at free-cell watermarks. Before each step, idle slots are purged while at most --wm-low percent of the
+    cells are free. At --wm-low percent free only the oldest half of the running requests (rounded up) run, at
+    --wm-critical percent only the oldest; paused requests keep their cells. The level rises at once but falls only
+    when a running request finishes. Pressure also holds admissions, which reopen when a running request finishes with
+    --wm-low percent free; a held request joins llama-server's deferred queue, which hands back one request per
+    released slot. A request paused for --wm-timeout seconds gets an error. Prompt chunks go oldest first. No eviction:
+    a step that doesn't fit takes master's path (fit_or_fail)."""
+    name = "watermark-pause"
 
     def __init__(self, a):
         super().__init__(a)
@@ -1383,16 +606,15 @@ class Watermarks(ByArrival, Policy):
         self.completed = False   # a running, not paused, request released its slot since the last update
 
     def update(self, sim, schedule):
-        """update_kv_watermarks(): the free percentage and the number of resident requests."""
-        if schedule and self.timeout:
+        """The free percentage and the number of resident requests; with schedule, also pause and resume them."""
+        if schedule:
             for r in sim.running():
                 if r.paused and sim.t - r.t_paused >= self.a.wm_timeout:
                     sim.st["timeouts"] += 1
                     sim.finish(r, "failed")
-        while self.purge and 100.0 * sim.free() / sim.pool <= self.a.wm_low and purge_idle(sim):
+        while 100.0 * sim.free() / sim.pool <= self.a.wm_low and purge_idle(sim):
             pass
-        reclaimable = 0 if self.purge else sum(s.cells for s in sim.idle())
-        free = 100.0 * (sim.free() + reclaimable) / sim.pool
+        free = 100.0 * sim.free() / sim.pool
         run = sorted(sim.running(), key=self.age)
         if not run:
             self.level, self.held = 0, False
@@ -1414,13 +636,10 @@ class Watermarks(ByArrival, Policy):
                     continue
                 r.paused = pause
                 if pause:
-                    r.t_paused, r.t_paused_step = sim.t, sim.step_no
+                    r.t_paused = sim.t
                     sim.st["pauses"] += 1
-                    if r.wait_since is None:   # a pause is a wait without progress, as an eviction is
-                        r.wait_since, r.wait_since_step = sim.t, sim.step_no
                 else:
                     sim.waits.append(sim.t - r.t_paused)
-                    r.evicted_steps += sim.step_no - r.t_paused_step
                     r.t_paused = None
         return free, n
 
@@ -1432,7 +651,7 @@ class Watermarks(ByArrival, Policy):
             sim.deferred.append(sim.queue.popleft())
         return None
 
-    def restore(self, sim):
+    def before_step(self, sim):
         self.update(sim, schedule=True)
 
     def pressure(self, sim, b):
@@ -1445,155 +664,94 @@ class Watermarks(ByArrival, Policy):
         self.completed |= not r.paused
 
 
-def evict_paused_first(sim, b):
-    """Until the step fits: reclaim idle slots, then evict the request with the fewest tokens among the paused ones,
-    else among the running ones, never the oldest or the batch's only owner; a request with nothing resident yet
-    has its prompt chunk held back instead."""
-    while b.tokens() > sim.free() and purge_idle(sim):
-        pass
-    while b.tokens() > sim.free():
-        owners = b.owners()
-        run = sim.running()
-        oldest = min(run, key=ByArrival.age)
-        cands = [r for r in run if (r.slot.cells or r in owners) and not (r in owners and len(owners) == 1)]
-        cands = [r for r in cands if r is not oldest] or cands
-        if not cands:
-            return
-        r = Proposal.fewest([r for r in cands if r.paused] or cands)
-        if r.slot.cells:
-            sim.drop(r, b)
-        else:
-            b.remove(r)
-
-
-class WatermarksEvict(Watermarks):
-    """v3-wm with an eviction fallback instead of master's path: when a step doesn't fit, paused requests are evicted
-    first (evict_paused_first) and recomputed later. The oldest evicted request comes back once its replay and next
-    step fit with --wm-low percent of the pool still free; nothing new is admitted while one waits."""
-    name = "v3-evict"
-
-    def next_admission(self, sim):
-        if sim.waiters:
-            while sim.queue:
-                sim.deferred.append(sim.queue.popleft())
-            return None
-        return super().next_admission(sim)
-
-    def restore(self, sim):
-        if sim.waiters:
-            r = min(sim.waiters, key=self.age)
-            base = r.recompute + r.next_work
-            if base > sim.pool:
-                sim.finish(r, "failed")
-            else:
-                need = min(sim.pool, base + int(self.a.wm_low / 100 * sim.pool))
-                while need > sim.free() and purge_idle(sim):
-                    pass
-                if need <= sim.free():
-                    sim.waiters.remove(r)
-                    sim.resume_dropped(r, newest=False)
-        self.update(sim, schedule=True)
-
-    def pressure(self, sim, b):
-        evict_paused_first(sim, b)
-
-
-class ProposalPause(Final):
-    """The proposal, pausing first as v3-wm does: at --wm-low / --wm-critical percent free the younger requests pause
-    with their KV resident (levels as in v3-wm, no pause timeout), and nothing new is admitted while one is paused.
-    When a step still doesn't fit, paused requests are evicted first (evict_paused_first); resume is the proposal's."""
-    name = "prop-pause"
-
-    def __init__(self, a):
-        super().__init__(a)
-        self.wm = Watermarks(a)
-        self.wm.timeout = False
-        self.wm.purge = False   # idle slots stay until a step needs them, as in the proposal; they count as free
-
-    def next_admission(self, sim):
-        if any(r.paused for r in sim.running()):
-            return None
-        return super().next_admission(sim)
-
-    def restore(self, sim):
-        super().restore(sim)
-        self.wm.update(sim, schedule=True)
-
-    def pressure(self, sim, b):
-        evict_paused_first(sim, b)
-
-    def on_release(self, sim, r):
-        self.wm.on_release(sim, r)
-
-
-class Newest(Policy):
-    name = "newest"
-
-    def can_launch(self, sim, r):
-        return not sim.waiters   # preempted requests sit at the front of the waiting queue
-
-    def prefill_order(self, sim):
-        # vLLM gives the token budget to running requests oldest first; in slot order the newest request can take
-        # the whole chunk budget, be preempted for it, resume and repeat forever
-        return sorted(sim.slots, key=lambda s: s.req.seq if s.req is not None else 0)
-
-    @staticmethod
-    def purge_idle(sim):
-        idle = sim.idle()
-        if not idle:
-            return False
-        sim.clear(min(idle, key=lambda s: s.t_used))
+def reclaim_idle(sim):
+    """Free the least recently used idle slot: saved to the prompt cache if it fits there without evicting, else
+    dropped."""
+    idle = sim.idle()
+    if not idle:
+        return False
+    s = min(idle, key=lambda s: s.t_used)
+    if s.cells * sim.m.cell_bytes <= sim.cache.room():
+        sim.save_idle(s)
+    else:
         sim.st["idle_purges"] += 1
-        return True
+    sim.clear(s)
+    return True
 
-    def restore(self, sim):
-        if not sim.waiters:
+
+def admission_budget(sim, a):
+    """Prompt tokens a new request may bring: the pool minus the known work of the running requests (prompt, tokens
+    generated and the next one), the new request's first token and one n_batch of guard."""
+    return sim.pool - sum(x.prompt + x.done_gen + 1 for x in sim.running()) - 1 - a.n_batch
+
+
+class AdmitEvict(ByArrival, Policy):
+    """The proposed policy (KVSWAP.md).
+    Admission: the oldest queued request if its known work fits (admission_budget), else the oldest one that fits; once
+    the oldest has been overtaken --overtake-cap times (0: the number of slots), only it may start. Nothing starts while
+    an evicted request waits.
+    A step: prompt chunks oldest arrival first. If it doesn't fit, reclaim idle slots, then evict by recompute the
+    request with the fewest tokens, never the oldest running request, ties going to the newer; a request with nothing
+    in the cache yet has its prompt chunk held back instead.
+    Resume: the oldest evicted request first, once its replay, its next step and --resume-frac of the pool are free."""
+    name = "admit-evict"
+
+    def next_admission(self, sim):
+        if sim.evicted or all(s.req is not None for s in sim.slots):
+            return None
+        head = sim.queue[0]
+        if not sim.running():
+            return head
+        budget = admission_budget(sim, self.a)
+        if head.prompt <= budget:
+            return head
+        if head.overtaken >= (self.a.overtake_cap or self.a.slots):
+            return None
+        r = next((q for q in sim.queue if q.prompt <= budget), None)
+        if r is not None:
+            head.overtaken += 1
+        return r
+
+    def before_step(self, sim):
+        if not sim.evicted:
             return
-        r = sim.waiters[0]
-        while r.recompute + 1 > sim.free() and self.purge_idle(sim):
+        r = min(sim.evicted, key=self.age)
+        base = r.recompute + r.next_work
+        if base > sim.pool:
+            sim.finish(r, "failed")
+            return
+        need = min(sim.pool, base + int(self.a.resume_frac * sim.pool))
+        while need > sim.free() and reclaim_idle(sim):
             pass
-        if r.recompute + 1 <= sim.free():
-            sim.waiters.popleft()
-            sim.resume_dropped(r, newest=True)
+        if need <= sim.free():
+            sim.resume(r)
+
+    @classmethod
+    def victim(cls, sim, cands):
+        """The fewest tokens to replay, never the oldest running request, ties going to the newer."""
+        oldest = min(sim.running(), key=cls.age)
+        return min([r for r in cands if r is not oldest] or cands, key=lambda r: (r.slot.cells, -r.arrival, -r.id))
 
     def pressure(self, sim, b):
-        dropped = False
+        while b.tokens() > sim.free() and reclaim_idle(sim):
+            pass
+        evicted = False
         while b.tokens() > sim.free():
-            if self.purge_idle(sim):
-                continue
             owners = b.owners()
-            cands = [r for r in sim.running() if r.slot.cells or r in owners]
+            cands = [r for r in sim.running()
+                     if (r.slot.cells or r in owners) and not (r in owners and len(owners) == 1)]
             if not cands:
                 break
-            r = max(cands, key=lambda r: r.seq)
+            r = self.victim(sim, cands)
             if r.slot.cells:
-                sim.drop(r, b, front=True)
-                dropped = True
+                sim.evict(r, b)
+                evicted = True
             else:
-                b.remove(r)   # nothing to free: it just waits this step
-        sim.st["episodes"] += dropped
+                b.remove(r)   # nothing in the cache yet: its prompt chunk waits for a later step
+        sim.st["episodes"] += evicted
 
 
-class Admit(Policy):
-    name = "admit"
-
-    def can_launch(self, sim, r):
-        run = sim.running()
-        held = sum(x.prompt + x.max_tokens for x in run)
-        return not run or held + r.prompt + r.max_tokens <= sim.pool
-
-    def pressure(self, sim, b):
-        while b.tokens() > sim.free() and Tiered.reclaim_idle(sim):
-            pass
-
-
-POLICIES = {p.name: p for p in (Fail, Largest, Bestfit, BestfitDrop, Tiered, Hybrid, HybridOverrun, HybridBestfit,
-                                HybridFail, HybridRecompute, V2, V2Guard, V2Margin1, V2Margin2, V2Victim, V2Newest,
-                                V2SpareOldest, V2Capped, Proposal, ProposalFeasible, ProposalCapped, Final,
-                                FinalUncapped, V2Literal, Master, Watermarks, WatermarksEvict, ProposalPause, Newest,
-                                Admit)}
-# descriptive names for the comparison with the watermark branch (KVSWAP-POLICY.md, result 8)
-POLICIES.update({"watermark-pause": Watermarks, "admit-evict": Final})
+POLICIES = {p.name: p for p in (Master, WatermarkPause, AdmitEvict)}
 
 
 class Session:
@@ -1651,8 +809,6 @@ class Agents:
                 if a.out_tail == "heavy" and self.rng.random() < a.long_p:   # a long write, e.g. a whole file
                     g = self.lognorm(a.long_mult * a.gen_tokens, 0.5, 16, a.max_tokens)
                 gap = self.rng.lognormvariate(math.log(a.gap), 0.7) if a.gap > 0 else 0.0
-                if a.fixed:   # returning.py's shape: every follow-up, reply and gap the same size
-                    u, g, gap = a.tool_tokens, a.gen_tokens, a.gap
                 if ctx + u + g > cap:
                     break
                 turns.append((u, g, gap))
@@ -1665,7 +821,7 @@ class Agents:
     def next_turn(self, sim, sess, t):
         u, g, sess.gap = sess.turns.popleft()
         sess.ctx += u
-        sim.schedule(t, Req(next(self.ids), t, sess.ctx, g, self.a.max_tokens, sess))
+        sim.schedule(t, Req(next(self.ids), t, sess.ctx, g, sess))
 
     def on_end(self, sim, r):
         sess = r.sess
@@ -1710,7 +866,7 @@ class Returning:
             return
         s = own[i % len(own)]
         self.ctx[s] += self.a.prompt_tokens if self.turn[s] == 0 else self.a.tool_tokens
-        r = Req(next(self.ids), sim.t, self.ctx[s], self.a.gen_tokens, self.a.max_tokens)
+        r = Req(next(self.ids), sim.t, self.ctx[s], self.a.gen_tokens)
         r.sess = Session(s, None, 0, [])
         r.client = (client, own, i)
         sim.schedule(sim.t, r)
@@ -1745,7 +901,7 @@ class Generic:
             g = int(min(cap - p, a.max_tokens, max(16, rng.lognormvariate(math.log(a.gen_tokens), 0.6))))
             if a.out_tail == "heavy" and rng.random() < a.long_p:
                 g = int(min(cap - p, a.max_tokens, max(16, rng.lognormvariate(math.log(a.long_mult * a.gen_tokens), 0.5))))
-            sim.schedule(t, Req(i, t, p, g, a.max_tokens))
+            sim.schedule(t, Req(i, t, p, g))
 
     def on_end(self, sim, r):
         self.ended += 1
@@ -1766,34 +922,13 @@ def run_one(a, name, check=False):
                goodput_req_h=len(done) / span * 3600, gen_tok_s=sim.st["tok_gen"] / span,
                ttft_p50_s=pct(ttft, 50), ttft_p99_s=pct(ttft, 99), gap_p99_s=pct(sim.gaps, 99),
                gap_max_s=max(sim.gaps, default=0.0), wait_max_s=max(sim.waits, default=0.0),
-               peak_ram_gib=sim.cache.peak / GIB, evicted_cells=sim.cache.evicted_cells, **sim.st)
-    # evictions per request: who gets evicted and how often (n_susp counts suspensions and drops)
-    victims = [r for r in sim.reqs if r.n_susp]
-    out.update(evicted_reqs=len(victims), evict_max=max((r.n_susp for r in victims), default=0),
-               evict_ge3=sum(1 for r in victims if r.n_susp >= 3),
-               evicted_ctx_mean=sum(r.prompt for r in victims) / max(1, len(victims)),
-               all_ctx_mean=sum(r.prompt for r in sim.reqs) / max(1, len(sim.reqs)),
-               replay_share=sim.st["tok_recompute"] / max(1, sim.st["tok_prompt"]))
-    # each request's longest wait without progress (queued, or evicted until new work): share over a timeout budget
-    lw = [r.longest_wait for r in reqs]
-    out.update(longest_wait_p50_s=pct(lw, 50), longest_wait_p99_s=pct(lw, 99), longest_wait_max_s=max(lw, default=0.0),
-               **{f"over_{s}s": sum(1 for x in lw if x > s) / max(1, len(lw)) for s in (60, 300, 600)})
-    # the same in server steps and tokens, which don't depend on the step-time model: waits, steps spent evicted,
-    # replayed tokens per generated token, and generated tokens per step (how many requests decode together)
-    lws = [r.longest_wait_steps for r in reqs]
-    ev = [r.evicted_steps for r in victims]
-    out.update(longest_wait_p50_steps=pct(lws, 50), longest_wait_p99_steps=pct(lws, 99),
-               longest_wait_max_steps=max(lws, default=0), evicted_steps_p99=pct(ev, 99),
-               evicted_steps_max=max(ev, default=0), replay_per_gen=sim.st["tok_recompute"] / max(1, sim.st["tok_gen"]),
+               peak_ram_gib=sim.cache.peak / GIB, cache_evicted_cells=sim.cache.evicted_cells, **sim.st)
+    # who gets evicted and how often; replayed tokens per generated token; generated tokens per step (batching)
+    victims = [r for r in sim.reqs if r.n_evicted]
+    out.update(evicted_reqs=len(victims), evict_max=max((r.n_evicted for r in victims), default=0),
+               evict_ge3=sum(1 for r in victims if r.n_evicted >= 3),
+               replay_per_gen=sim.st["tok_recompute"] / max(1, sim.st["tok_gen"]),
                gen_per_step=sim.st["tok_gen"] / max(1, sim.st["steps"]))
-    # who pays for evictions: the smaller and the larger half of the requests by final context (prompt + output)
-    cut = pct([r.prompt + r.gen for r in reqs], 50)
-    for half, sel in (("small", [r for r in reqs if r.prompt + r.gen <= cut]),
-                      ("large", [r for r in reqs if r.prompt + r.gen > cut])):
-        ev = [r.evicted_steps for r in sel]
-        out.update({f"evictions_{half}": sum(r.n_susp for r in sel), f"ev_{half}_p99_steps": pct(ev, 99),
-                    f"ev_{half}_max_steps": max(ev, default=0),
-                    f"lat_{half}_p99_s": pct([r.t_end - r.arrival for r in sel if r.state == "done"], 99)})
     if wl.wfs is not None:
         ok = [w for w in wl.wfs if w.t_end is not None and not w.failed]
         out.update(wf_started=len(wl.wfs), wf_ok=len(ok), goodput_wf_h=len(ok) / span * 3600,
@@ -1812,12 +947,11 @@ COLUMNS = [
     ("TTFT p50/p99 s", ("ttft_p50_s", "ttft_p99_s"), "{:.1f}/{:.1f}"),
     ("gap p99/max s", ("gap_p99_s", "gap_max_s"), "{:.2f}/{:.1f}"),
     ("wait max s", "wait_max_s", "{:.0f}"),
-    ("episodes", "episodes", "{}"),
-    ("swapped", "victims", "{}"),
-    ("dropped", "drops", "{}"),
+    ("err-all", "fail_all", "{}"),
+    ("evictions", "evictions", "{}"),
+    ("pauses", "pauses", "{}"),
     ("trimmed tok", "trimmed", "{}"),
-    ("recompute tok", "tok_recompute", "{}"),
-    ("swap copies s", ("copy_swap", "copy_restore"), "{:.1f}+{:.1f}"),
+    ("replay tok", "tok_recompute", "{}"),
     ("cache copies s", ("copy_idle", "copy_load"), "{:.1f}+{:.1f}"),
     ("peak RAM GiB", "peak_ram_gib", "{:.1f}"),
 ]
@@ -1833,7 +967,7 @@ def table(rows):
     return "\n".join("  ".join(v.rjust(w[i]) if i else v.ljust(w[i]) for i, v in enumerate(row)) for row in cells)
 
 
-def parse(argv=None):
+def parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--policies", default=",".join(POLICIES))
@@ -1841,8 +975,6 @@ def parse(argv=None):
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", help="write the results as JSON")
     ap.add_argument("--wall-limit", type=float, default=0, help="give up on a policy after this many seconds")
-    ap.add_argument("--max-wait", type=float, default=0,
-                    help="seconds a request may wait without progress (queued or evicted) before it fails; 0 = no limit")
     ap.add_argument("--out-tail", choices=["light", "heavy"], default="light",
                     help="heavy: --long-p of the replies are long writes of --long-mult times the usual length")
     ap.add_argument("--long-p", type=float, default=0.1)
@@ -1855,44 +987,30 @@ def parse(argv=None):
     g.add_argument("--no-cache-idle-slots", dest="cache_idle_slots", action="store_false")
     g.add_argument("--idle-before-load", action="store_true",
                    help="save and clear idle slots before a task loads its prompt from the cache, not after")
-    g.add_argument("--mem-available", type=float, default=0, help="GiB of free memory tiered respects; 0 = unchecked")
     g = ap.add_argument_group("model and copies")
     g.add_argument("--model", choices=list(MODELS), default="moe30b", help="step-time calibration")
     g.add_argument("--cell-bytes", type=int, default=0, help="KV bytes per cell (default: the model's)")
     g.add_argument("--attn-layers", type=int, default=0, help="(default: the model's)")
     g.add_argument("--save-gbps", type=float, default=2.0, help="into fresh pages (pinbench; also measured on server saves)")
-    g.add_argument("--restore-gbps", type=float, default=12.0, help="from the snapshot's buffer (restorebench: 12-18)")
+    g.add_argument("--restore-gbps", type=float, default=12.0, help="from the entry's buffer (restorebench: 12-18)")
     g.add_argument("--copy-us", type=float, default=6.5, help="per save copy call (pinbench: 98,500 calls in 716 ms)")
     g.add_argument("--restore-copy-us", type=float, default=5.2, help="per restore copy call (restorebench)")
     g.add_argument("--attn", choices=["shared", "own"], default="shared",
-                   help="what attention reads: every used cell (unified KV today) or each request's own (#29510)")
-    g.add_argument("--restore-layout", choices=["same", "contiguous"], default="same",
-                   help="runs of a loaded or restored state: as saved, or one free stretch")
-    g.add_argument("--gather", action="store_true", help="one copy per layer for K and V however scattered (#30252)")
+                   help="what attention reads: every used cell (unified KV today) or each request's own")
     g.add_argument("--cpu-scale", type=float, default=1.0,
                    help="the server's CPU work per step and its RAM copies this many times slower relative to the GPU")
     g.add_argument("--prefill-scale", type=float, default=1.0,
                    help="multiply prompt-processing (and replay) time, against unchanged decode steps")
-    g = ap.add_argument_group("tiered")
-    g.add_argument("--headroom", type=int, default=16, help="steps of decode growth to cover beyond the deficit")
-    g.add_argument("--trim-max", type=float, default=5.0, help="seconds a prompt may be trimmed before it is exempt")
-    g.add_argument("--age-max", type=float, default=30.0, help="seconds a victim may wait before new tasks wait")
-    g.add_argument("--min-resident", type=int, default=32, help="steps after a restore before it is a victim again")
-    g.add_argument("--restore-headroom", type=int, default=64, help="steps of decode growth free before a restore")
-    g.add_argument("--out-estimate", type=float, default=512, help="hybrid: expected output before any completes")
-    g.add_argument("--out-margin", type=float, default=2.0, help="hybrid: reserve this multiple of the average output")
-    g.add_argument("--p-hit", type=float, default=0.5, help="chance an evicted cache entry would have been used")
-    g.add_argument("--evict-cap", type=int, default=2, help="v2-cap: evictions a request takes before it is spared")
+    g = ap.add_argument_group("policies")
     g.add_argument("--overtake-cap", type=int, default=0,
-                   help="proposal: times the oldest queued request may be overtaken (0: the number of slots)")
-    g.add_argument("--wm-low", type=float, default=20, help="v3-wm: free-cell percentage that pauses half the requests")
-    g.add_argument("--wm-critical", type=float, default=10, help="v3-wm: free-cell percentage that leaves one running")
-    g.add_argument("--wm-timeout", type=float, default=3600, help="v3-wm: seconds a request may stay paused")
+                   help="admit-evict: times the oldest queued request may be overtaken (0: the number of slots)")
     g.add_argument("--resume-frac", type=float, default=0.25,
-                   help="proposal: share of the pool free beyond a replay and its next step before it resumes")
-    g.add_argument("--resume-room", type=float, default=1.0,
-                   help="v2-few and later: n_batch multiples free beyond a replay and its next step before it resumes")
-    g.add_argument("--no-recompute", dest="recompute", action="store_false", help="as for hybrid models")
+                   help="admit-evict: share of the pool free beyond a replay and its next step before it resumes")
+    g.add_argument("--wm-low", type=float, default=20,
+                   help="watermark-pause: free-cell percentage that pauses half the requests")
+    g.add_argument("--wm-critical", type=float, default=10,
+                   help="watermark-pause: free-cell percentage that leaves one running")
+    g.add_argument("--wm-timeout", type=float, default=3600, help="watermark-pause: seconds a request may stay paused")
     g = ap.add_argument_group("agents workload")
     g.add_argument("--workflows", type=int, default=10)
     g.add_argument("--concurrent", type=int, default=1, help="workflows at a time")
@@ -1904,8 +1022,7 @@ def parse(argv=None):
     g.add_argument("--turns-max", type=int, default=20)
     g.add_argument("--gap", type=float, default=3.0, help="median tool-call seconds between turns")
     g.add_argument("--stagger", type=float, default=1.0)
-    g.add_argument("--max-tokens", type=int, default=4096)
-    g.add_argument("--fixed", action="store_true", help="fixed sizes and gaps instead of random ones")
+    g.add_argument("--max-tokens", type=int, default=4096, help="the clients' max_tokens: caps every output")
     g = ap.add_argument_group("returning workload (returning.py; also --prompt-tokens, --tool-tokens, --gen-tokens, "
                               "--turns-max)")
     g.add_argument("--sessions", type=int, default=12)
@@ -1914,91 +1031,88 @@ def parse(argv=None):
     g.add_argument("--requests", type=int, default=200)
     g.add_argument("--rate", type=float, default=0.5, help="requests per second")
     g.add_argument("--prompt-tokens", type=int, default=4000, help="median prompt")
-    return ap.parse_args(argv)
+    return ap
+
+
+def parse(argv=None):
+    return parser().parse_args(argv)
+
+
+def gen_state(sim, cells):
+    """Hand-made state: one generating request per slot with these cells, arrivals 0, 1, 2, ..."""
+    reqs = []
+    for i, c in enumerate(cells):
+        r = Req(i, float(i), 100, 10)
+        r.state, r.slot, sim.slots[i].req, sim.slots[i].cells = "gen", sim.slots[i], r, c
+        sim.used += c
+        reqs.append(r)
+    return reqs
 
 
 def selftest():
     base = ["--workflows", "2", "--subagents", "3", "--turns-min", "3", "--turns-max", "6", "--seed", "3"]
+    # without pressure nothing is evicted, paused, trimmed or failed; the two arrival-order policies run the same steps
     a = parse(base + ["--pool", "2000000"])
     res = {p: run_one(a, p, check=True) for p in POLICIES}
-    # policies that order prompt chunks by age finish in a different order, so only the slot-order ones must match
-    spans = {round(r["makespan_s"], 9) for p, r in res.items() if POLICIES[p].prefill_order is Policy.prefill_order}
-    assert len(spans) == 1, f"without pressure every policy must behave the same: {spans}"
-    assert all(r["victims"] == r["drops"] == r["failed"] == r["trimmed"] == 0 for r in res.values())
+    assert all(r["evictions"] == r["pauses"] == r["failed"] == r["trimmed"] == 0 for r in res.values()), res
+    assert res["watermark-pause"]["makespan_s"] == res["admit-evict"]["makespan_s"], res
 
+    # under pressure master errors requests and watermark-pause pauses, while admit-evict completes every request: on
+    # agents by admission alone, on a heavy-tailed generic load with evictions
     a = parse(base + ["--pool", "24000", "--cache-ram", "-1", "--subagents", "6", "--turns-min", "8", "--turns-max", "12"])
     res = {p: run_one(a, p, check=True) for p in POLICIES}
-    for p in ("largest", "bestfit", "tiered", "newest", "admit"):
-        assert res[p]["failed"] == 0, (p, res[p]["failed"])
-    assert res["fail"]["failed"] > 0 and res["largest"]["victims"] > 0
+    assert res["master"]["fail_all"] > 0 and res["watermark-pause"]["pauses"] > 0, res
+    assert res["admit-evict"]["failed"] == 0, res
+    a = parse(["--workload", "generic", "--requests", "40", "--rate", "1", "--pool", "24000", "--prompt-tokens", "2000",
+               "--gen-tokens", "1500", "--out-tail", "heavy", "--max-tokens", "16384", "--seed", "3"])
+    res = {p: run_one(a, p, check=True) for p in POLICIES}
+    assert res["master"]["fail_all"] > 0 and res["watermark-pause"]["pauses"] > 0, res
+    assert res["admit-evict"]["failed"] == 0 and res["admit-evict"]["evictions"] > 0, res
 
-    # victim choice on a hand-made state: three generating requests, a deficit of 100 cells
-    a = parse(["--pool", "5000"])
-    sim = Sim(a, Largest(a), Generic(a, random.Random(0)))
-    b = Batch()
-    for i, (cells, runs) in enumerate([(3000, 2), (1000, 900), (500, 1)]):
-        r = Req(i, 0.0, 100, 10, 10)
-        r.state, r.slot = "gen", sim.slots[i]
-        sim.slots[i].req, sim.slots[i].cells, sim.slots[i].runs = r, cells, runs
-        sim.used += cells
-        b.items.append([r, 1, "gen"])
-    assert [r.slot.cells for r in Largest(a).pick(sim, b, 100)] == [3000]
-    assert [r.slot.cells for r in Bestfit(a).pick(sim, b, 100)] == [500]
-
-    # one victim among three generating requests (arrivals 0, 1, 2), one cell short
-    cases = [(V2Guard, [3000, 500, 1000], [0, 0, 0], 1), (V2Victim, [3000, 500, 1000], [0, 0, 0], 1),
-             (V2Newest, [3000, 500, 1000], [0, 0, 0], 2), (V2SpareOldest, [500, 3000, 1000], [0, 0, 0], 2),
-             (V2Guard, [500, 3000, 1000], [0, 0, 0], 0), (V2Capped, [3000, 500, 1000], [0, 2, 0], 2),
-             (V2Capped, [3000, 500, 1000], [2, 2, 2], 2), (V2SpareOldest, [3000, 500, 500], [0, 0, 0], 1),
-             (Proposal, [3000, 500, 500], [0, 0, 0], 2), (Proposal, [500, 3000, 1000], [0, 0, 0], 2),
-             (ProposalCapped, [500, 3000, 1000], [0, 0, 2], 1), (ProposalCapped, [3000, 500, 1000], [2, 2, 2], 1)]
-    for policy, cells, evicted, dropped in cases:
+    # the victim among three generating requests (arrivals 0, 1, 2), one cell short: the fewest tokens, never the
+    # oldest running request, ties going to the newer
+    for cells, victim in (([3000, 500, 1000], 1), ([3000, 500, 500], 2), ([500, 3000, 1000], 2)):
         a = parse(["--pool", str(sum(cells) + 2)])
-        sim = Sim(a, policy(a), Generic(a, random.Random(0)))
+        sim = Sim(a, AdmitEvict(a), Generic(a, random.Random(0)))
+        reqs = gen_state(sim, cells)
         b = Batch()
-        reqs = []
-        for i, (c, n) in enumerate(zip(cells, evicted)):
-            r = Req(i, float(i), 100, 10, 10)
-            r.state, r.slot, r.n_susp = "gen", sim.slots[i], n
-            sim.slots[i].req, sim.slots[i].cells = r, c
-            sim.used += c
-            b.items.append([r, 1, "gen"])
-            reqs.append(r)
+        b.items = [[r, 1, "gen"] for r in reqs]
         sim.policy.pressure(sim, b)
         states = [r.state for r in reqs]
-        assert states.count("dropped") == 1 and states.index("dropped") == dropped, (policy.name, cells, states)
+        assert states.count("evicted") == 1 and states.index("evicted") == victim, (cells, states)
 
-    # resume order: one request generating, two evicted; the older one needs more than is free, the newer one fits
-    for policy, resumed in ((Proposal, []), (ProposalFeasible, [2])):
-        a = parse(["--pool", "10000"])
-        sim = Sim(a, policy(a), Generic(a, random.Random(0)))
-        reqs = []
-        for i, (cells, replay) in enumerate([(5000, 0), (0, 4000), (0, 1000)]):
-            r = Req(i, float(i), 100, 10, 10)
-            r.slot, sim.slots[i].req, sim.slots[i].cells = sim.slots[i], r, cells
-            sim.used += cells
-            r.state = "gen" if cells else "dropped"
-            if not cells:
-                r.recompute, r.t_susp, r.t_susp_step = replay, 0.0, 0
-                sim.waiters.append(r)
-            reqs.append(r)
-        sim.policy.restore(sim)
-        assert [i for i, r in enumerate(reqs) if r.state == "prefill"] == resumed, policy.name
+    # resume: one request generating, two evicted; the older one needs more than is free, the newer one would fit.
+    # Neither resumes until the older one fits with a quarter of the pool to spare
+    a = parse(["--pool", "10000"])
+    sim = Sim(a, AdmitEvict(a), Generic(a, random.Random(0)))
+    reqs = gen_state(sim, [5000, 0, 0])
+    for r, replay in zip(reqs[1:], (4000, 1000)):
+        r.state, r.recompute, r.t_evicted = "evicted", replay, 0.0
+        sim.evicted.append(r)
+    sim.policy.before_step(sim)
+    assert [r.state for r in reqs] == ["gen", "evicted", "evicted"], [r.state for r in reqs]
+    sim.finish(reqs[0], "done")   # its cells stay in the idle slot until the resume reclaims them
+    sim.policy.before_step(sim)
+    assert [r.state for r in reqs] == ["done", "prefill", "evicted"] and sim.used == 0, [r.state for r in reqs]
 
-    # admission order: one request runs with 5000 of 10000 cells; queued: a 6000-token prompt, then a 1000-token one
+    # admission: one request runs with 5000 of 10000 cells; queued: a 6000-token prompt, then a 1000-token one. The
+    # younger one overtakes, at most --overtake-cap times (0: the number of slots, 4 here); nothing starts while an
+    # evicted request waits
     a = parse(["--pool", "10000", "--slots", "4", "--n-batch", "512"])
-    for policy, picks in ((V2Guard, [None] * 5), (Final, [2, 2, 2, 2, None]), (FinalUncapped, [2] * 5)):
-        sim = Sim(a, policy(a), Generic(a, random.Random(0)))
-        r = Req(0, 0.0, 4999, 10, 10)
-        r.state, r.slot, sim.slots[0].req, sim.slots[0].cells, sim.used = "gen", sim.slots[0], r, 5000, 5000
-        sim.queue.extend([Req(1, 1.0, 6000, 10, 10), Req(2, 2.0, 1000, 10, 10)])
-        got = [getattr(sim.policy.next_admission(sim), "id", None) for _ in picks]
-        assert got == picks, (policy.name, got)
+    sim = Sim(a, AdmitEvict(a), Generic(a, random.Random(0)))
+    r = Req(0, 0.0, 4999, 10)
+    r.state, r.slot, sim.slots[0].req, sim.slots[0].cells, sim.used = "gen", sim.slots[0], r, 5000, 5000
+    sim.queue.extend([Req(1, 1.0, 6000, 10), Req(2, 2.0, 1000, 10)])
+    got = [getattr(sim.policy.next_admission(sim), "id", None) for _ in range(5)]
+    assert got == [2, 2, 2, 2, None], got
+    sim.queue[0].overtaken = 0
+    sim.evicted.append(Req(3, 3.0, 100, 10))
+    assert sim.policy.next_admission(sim) is None
 
     # master's retry at half the batch size: the prompt chunk keeps what fits in the 100 free cells
     a = parse(["--pool", "1000"])
     sim = Sim(a, Master(a), Generic(a, random.Random(0)))
-    g, p = Req(0, 0.0, 100, 10, 10), Req(1, 1.0, 900, 10, 10)
+    g, p = Req(0, 0.0, 100, 10), Req(1, 1.0, 900, 10)
     for i, (r, state, cells) in enumerate(((g, "gen", 800), (p, "prefill", 100))):
         r.state, r.slot, sim.slots[i].req, sim.slots[i].cells = state, sim.slots[i], r, cells
     sim.used = 900
@@ -2010,37 +1124,16 @@ def selftest():
     # watermarks: three running requests (arrivals 0, 1, 2) and one queued; free cells set the level and who runs
     a = parse(["--pool", "1000", "--slots", "4"])
     for each, paused in ((283, [False, False, True]), (316, [False, True, True])):
-        sim = Sim(a, Watermarks(a), Generic(a, random.Random(0)))
-        reqs = [Req(i, float(i), 100, 10, 10) for i in range(3)]
-        for i, r in enumerate(reqs):
-            r.state, r.slot, sim.slots[i].req, sim.slots[i].cells = "gen", sim.slots[i], r, each
-        sim.used = 3 * each
-        sim.policy.restore(sim)
+        sim = Sim(a, WatermarkPause(a), Generic(a, random.Random(0)))
+        reqs = gen_state(sim, [each] * 3)
+        sim.policy.before_step(sim)
         assert [r.paused for r in reqs] == paused, (each, [r.paused for r in reqs])
-        sim.queue.append(Req(3, 3.0, 50, 10, 10))
+        sim.queue.append(Req(3, 3.0, 50, 10))
         assert sim.policy.next_admission(sim) is None and len(sim.deferred) == 1   # held: deferred
         if each == 283:
             # the oldest finishes; its idle cells are purged, 43% is free: the level drops and admission reopens
             sim.finish(reqs[0], "done")
             assert getattr(sim.policy.next_admission(sim), "id", None) == 3 and sim.policy.level == 0
-
-    # pause, then evict: the paused request 2 goes before the smaller running request 1, and its pause ends
-    for policy in (WatermarksEvict, ProposalPause):
-        a = parse(["--pool", "4501"])
-        sim = Sim(a, policy(a), Generic(a, random.Random(0)))
-        b = Batch()
-        reqs = []
-        for i, (cells, paused) in enumerate(((3000, False), (500, False), (1000, True))):
-            r = Req(i, float(i), 100, 10, 10)
-            r.state, r.slot, sim.slots[i].req, sim.slots[i].cells = "gen", sim.slots[i], r, cells
-            if paused:
-                r.paused, r.t_paused, r.t_paused_step = True, 0.0, 0
-            else:
-                b.items.append([r, 1, "gen"])
-            sim.used += cells
-            reqs.append(r)
-        sim.policy.pressure(sim, b)
-        assert [r.state for r in reqs] == ["gen", "gen", "dropped"] and not reqs[2].paused, (policy.name, reqs)
     print("selftest ok")
 
 

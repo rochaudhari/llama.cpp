@@ -1,68 +1,53 @@
-# KV swapping: policy simulation and benchmarks
+# KV pressure: admit-evict simulation and benchmark
 
-What should llama-server do when concurrent requests outgrow its unified KV pool: suspend requests to RAM, as the kv-swap branch does, or admit only what fits? `KVSWAP.md` has the method, the results and the recommendation. `KVSWAP-POLICY.md` follows it up for the KV-swap v2 design: the proposed admission, eviction, resume and deadline policy, with its results. This file says how to run everything. Commands run from this directory.
+`KVSWAP.md` proposes how llama-server should admit, evict and resume requests when they outgrow its unified KV pool (admit-evict), and compares it in simulation with master and with pausing at free-cell watermarks. This file says how to rerun it. Commands run from this directory.
 
-- `scripts/kvswap_sim.py`: the simulator. It models the server, the policies and the workloads. Python 3, standard library, no GPU.
-- `scripts/kvswap_grid.py`: runs the simulator over a grid of settings and ranks the policies.
-- `scripts/kvswap_eviction.py`: the v2 policy study. It reruns policies on the grid points that evict, runs the sampled experiments, and prints the tables in KVSWAP-POLICY.md.
-- `scripts/pinbench.cu`, `scripts/restorebench.cu`: what saving a slot's KV state to host memory and restoring it cost, the two copies a suspension makes.
+- `scripts/kvswap_sim.py`: the simulator. It models the server, the three policies and the workloads. Python 3, standard library, no GPU.
+- `scripts/kvswap_grid.py`: runs the simulator over the grid and prints the comparison.
+- `scripts/pinbench.cu`, `scripts/restorebench.cu`: what saving a slot's KV state to host memory and loading it back cost, the copies the simulator charges for the RAM prompt cache.
 - `scripts/returning.py`, with `gen.py` and `runinfo.py`: the multi-turn client used to check the simulator against a real server.
 
 ## Simulator
 
 ```sh
 python3 scripts/kvswap_sim.py --selftest
-# one setting, every policy, as a table
+# one setting, the three policies, as a table
 python3 scripts/kvswap_sim.py --workload agents --pool 65536 --slots 8 --idle-before-load
 python3 scripts/kvswap_sim.py --model dense27b --workload generic --rate 1 --prompt-tokens 4000 --gen-tokens 1024 \
-    --policies largest,hybrid,admit
+    --out-tail heavy --idle-before-load
 ```
 
-- Workloads:
+- Policies (`--policies`): `master`, `watermark-pause`, `admit-evict`.
+- Workloads (`--workload`):
   - `agents`: workflows of parallel multi-turn subagents with tool-call gaps;
   - `generic`: Poisson single requests;
   - `returning`: the shape of `returning.py`.
-- Policies:
-  - `fail`: master;
-  - `largest`: the kv-swap branch;
-  - `bestfit`, `bestfit-d`, `tiered`: other victim choices;
-  - `admit`, `hybrid`, `hybrid-b`, `hybrid-o`, `hybrid-f`, `hybrid-r`: admission control with different overflow paths;
-  - `newest`: vLLM-like recompute.
-
-  KVSWAP.md describes each.
 - Main options:
   - `--model moe30b|dense27b`: step-time calibration;
+  - `--out-tail light|heavy`: with `heavy`, 10% of outputs are 20x the median;
+  - `--idle-before-load`: the launch-order fix (idle slots are saved and cleared before a task loads its cached prompt);
   - `--attn shared|own`: attention over all used cells or only the request's own;
   - `--cache-ram GiB`;
-  - `--idle-before-load`: the launch-order fix;
-  - `--gather`: one copy per layer however scattered;
-  - `--out-margin`: hybrid's reservation as a multiple of the average output;
-  - `--policies`.
+  - admit-evict's dials `--overtake-cap` and `--resume-frac`; watermark-pause's `--wm-low`, `--wm-critical` and `--wm-timeout`;
+  - `--prefill-scale`, `--cpu-scale`: prompt processing, or the server's CPU work, slower or faster than on the A40.
 
   `--help` lists all.
 
-A grid runs every policy on the same requests at each point. It ranks them by goodput relative to the best policy at that point, with failures and worst pauses beside it:
+## The comparison in KVSWAP.md
+
+Four grids, one per model and output tail. Each runs every policy on the same requests at 1,512 points and takes about 5-10 minutes with 28 jobs (`--jobs`). All runs are seeded.
 
 ```sh
-python3 scripts/kvswap_grid.py --out data/kvswap-sim/mygrid --extra "--idle-before-load --model moe30b"
-python3 scripts/kvswap_grid.py --summarize data/kvswap-sim/mygrid
+cd scripts
+for m in moe30b dense27b; do for t in light heavy; do
+  python3 kvswap_grid.py --out ../data/kvswap-sim/compare-$m-$t --extra "--idle-before-load --model $m --out-tail $t"
+done; done
+python3 kvswap_grid.py --summarize ../data/kvswap-sim/compare-*/
 ```
 
-- A full grid takes about 15 minutes with 28 jobs (`--jobs`).
-- `--only key=value,...` runs part of it, e.g. `--only workload=agents,pool=65536`.
-- KVSWAP.md lists the grids behind its tables and the commands to rerun them. All grids are seeded.
-
-For the v2 policy study, KVSWAP-POLICY.md lists the exact commands. For example:
-
-```sh
-python3 scripts/kvswap_eviction.py followup --out grid11 --policies prop,prop-ff   # needs grid10
-python3 scripts/kvswap_eviction.py sample room                                     # needs grid10 and grid11
-python3 scripts/kvswap_eviction.py summary grid13
-# result 8: pausing at free-cell watermarks (watermark-pause) vs master and the design (admit-evict)
-python3 scripts/kvswap_grid.py --out data/kvswap-sim/grid14-moe30b-heavy --policies master,watermark-pause,admit-evict \
-    --extra "--idle-before-load --out-margin 1.0 --model moe30b --out-tail heavy"
-python3 scripts/kvswap_eviction.py outcomes --runs grid14 --policies master,watermark-pause,admit-evict
-```
+- The summary pools the grids it is given, and its legend explains the columns.
+- `--policies` picks policies (default: all three). `--only key=value,...` runs part of the grid, e.g. `--only workload=agents,pool=65536`, and `--limit N` the first N points.
+- Each grid writes `results.jsonl`, one row per point and policy. Rows are appended, so use a fresh directory.
 
 ## Copy costs
 
@@ -71,7 +56,7 @@ nvcc -O2 -o pinbench scripts/pinbench.cu
 ./pinbench 144 96        # save, contiguous: 96 copies (48 layers x K, V) of one 144 MiB state
 ./pinbench 144 98500     # save, one copy per ~1.5 KiB run, as for a state whose cells are scattered
 nvcc -O2 -o restorebench scripts/restorebench.cu
-./restorebench 1560 96 1 # restore: contiguous, and one copy per 1 KiB run, from pageable and pinned buffers
+./restorebench 1560 96 1 # load: contiguous, and one copy per 1 KiB run, from pageable and pinned buffers
 ```
 
 The simulator's copy costs come from these runs:
@@ -106,7 +91,7 @@ python3 scripts/returning.py --port 8091 --sessions 12 --clients 4 --turns 6 --p
     --gen-tokens 300 --seed 5 --out returning.json
 grep -c "failed to restore state" server.log
 python3 scripts/kvswap_sim.py --workload returning --sessions 12 --clients 4 --turns-max 6 --prompt-tokens 3000 \
-    --tool-tokens 1500 --gen-tokens 300 --slots 8 --pool 57344 --policies fail
+    --tool-tokens 1500 --gen-tokens 300 --slots 8 --pool 57344 --policies master
 ```
 
 `returning.py` prints a summary line and writes the details to `--out`, including `wall_s`, `gen_tok_s` and `n_errors`. Set `CLIENT_CPUS` (e.g. `24-31`) to pin the client away from the server's cores.

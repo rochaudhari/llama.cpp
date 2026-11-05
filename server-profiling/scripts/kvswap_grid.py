@@ -1,13 +1,14 @@
-"""Run kvswap_sim.py over a grid of workloads and server settings, and rank the policies.
+"""Run kvswap_sim.py over a grid of workloads and server settings, and compare the policies.
 
-Each grid point runs every policy on the same requests (same seed). A policy's relative goodput at a point is its
-goodput over the best policy's there: completed workflows per hour for agents, completed requests per hour for
-generic loads. Failed requests, the worst pause between two tokens and the longest wait for a restore are summarized
-next to it, since goodput alone hides them.
-usage: kvswap_grid.py --out DIR [--grid agents,generic] [--seeds 2] [--jobs 28] [--policies ...]
-       kvswap_grid.py --summarize DIR
+Each grid point runs every policy on the same requests (same seed). The summary pools grids (e.g. one per model and
+output tail) and compares the policies over the points under pressure, where any of them evicted, paused or errored.
+Completions and errors come first. Speed is compared only where a policy made no error: a run that errors requests
+ends early, so plain goodput would reward errors.
+usage: kvswap_grid.py --out DIR [--grid agents,generic] [--seeds 2] [--jobs 28] [--policies ...] [--extra '...']
+       kvswap_grid.py --summarize DIR [DIR ...]
 """
 import argparse
+import collections
 import itertools
 import json
 import multiprocessing
@@ -70,55 +71,64 @@ POINT_KEYS = ["workload", "pool", "subagents", "concurrent", "slots", "workflows
               "max_tokens", "prompt_tokens", "gen_tokens", "rate", "requests", "seed"]
 
 
-def summarize(path, out=sys.stdout):
-    rows = [json.loads(line) for line in open(os.path.join(path, "results.jsonl"))]
-    points = {}
-    for r in rows:
-        points.setdefault(point_key(r), []).append(r)
-    for rs in points.values():
-        best = max(goodput(r) for r in rs) or 1e-9
-        for r in rs:
-            r["rel"] = goodput(r) / best
-            r["loose"] = r["max_tokens"] == r["pool"]
+def grid_flags(path):
+    """The model and output tail a grid ran with, from its --extra flags."""
+    with open(os.path.join(path, "grid.json")) as f:
+        extra = json.load(f)["args"]["extra"].split()
+    a, _ = ks.parser().parse_known_args(extra)
+    return a.model, a.out_tail
 
-    def table(title, sel):
-        sel = [r for r in rows if sel(r)]
-        if not sel:
-            return
-        n_points = len({point_key(r) for r in sel})
-        print(f"\n{title} ({n_points} points)", file=out)
-        print(f"{'policy':8} {'rel mean':>8} {'rel p10':>7} {'best':>5} {'w/ fails':>8} {'fails/pt':>8} "
-              f"{'gap max p50':>11} {'gap max p90':>11} {'wait max p90':>12} {'errors':>6}", file=out)
-        for p in dict.fromkeys(r["policy"] for r in sel):
-            rs = [r for r in sel if r["policy"] == p]
-            ok = [r for r in rs if "error" not in r]
-            rel = sorted(r["rel"] for r in rs)
-            print(f"{p:8} {sum(rel) / len(rel):8.2f} {ks.pct(rel, 10):7.2f} "
-                  f"{sum(x >= 0.98 for x in rel) / len(rel):5.0%} "
-                  f"{sum(r.get('failed', 0) > 0 for r in rs) / len(rs):8.0%} "
-                  f"{sum(r.get('failed', 0) for r in ok) / max(1, len(ok)):8.1f} "
-                  f"{ks.pct([r['gap_max_s'] for r in ok], 50):11.1f} {ks.pct([r['gap_max_s'] for r in ok], 90):11.1f} "
-                  f"{ks.pct([r['wait_max_s'] for r in ok], 90):12.1f} {len(rs) - len(ok):6}", file=out)
 
-    print("rel = goodput / best policy's at the same point; best = share of points within 2% of the best;", file=out)
-    print("w/ fails = share of points where the policy errored at least one request; gap max = worst pause", file=out)
-    print("between two tokens of a request (s); wait max = longest wait of a suspended request (s)", file=out)
-    table("all points", lambda r: True)
+def summarize(paths, out=sys.stdout):
+    points = collections.defaultdict(dict)   # (workload, tail, model, point) -> {policy: row}
+    policies, models = [], []
+    for path in paths:
+        model, tail = grid_flags(path)
+        if model not in models:
+            models.append(model)
+        with open(os.path.join(path, "results.jsonl")) as f:
+            for r in map(json.loads, f):
+                if "error" in r:   # over --wall-limit: the point drops out
+                    continue
+                points[r["workload"], tail, model, point_key(r)][r["policy"]] = r
+                if r["policy"] not in policies:
+                    policies.append(r["policy"])
     for wl in ("agents", "generic"):
-        table(f"{wl}", lambda r, wl=wl: r["workload"] == wl)
-        for attn in ("shared", "own"):
-            table(f"{wl}, attention {attn}", lambda r, wl=wl, attn=attn: r["workload"] == wl and r["attn"] == attn)
-        for loose in (False, True):
-            name = "max_tokens = pool (loose)" if loose else "max_tokens tight"
-            table(f"{wl}, {name}", lambda r, wl=wl, loose=loose: r["workload"] == wl and r["loose"] == loose)
-    for ram in (8, 32):
-        table(f"agents, cache-ram {ram} GiB", lambda r, ram=ram: r["workload"] == "agents" and r["cache_ram"] == ram)
+        for tail in ("heavy", "light"):
+            pts = [x for k, x in points.items() if k[:2] == (wl, tail) and len(x) == len(policies)]
+            press = [x for x in pts if any(r["evictions"] or r["pauses"] or r["failed"] for r in x.values())]
+            if not press:
+                continue
+            print(f"\n{wl}, {tail} tail: {len(press)} of {len(pts)} points under pressure ({', '.join(models)})",
+                  file=out)
+            print(f"{'policy':16} {'completed':>9} {'err pts':>7} {'err-all':>7} | {'speed':>5} {'p10':>5} {'at':>5} |"
+                  f" {'evict':>6} {'pause':>6} | {'replay':>6} {'wait90':>6} {'gap90':>6} {'ttft50':>6}", file=out)
+            for p in policies:
+                rs = [x[p] for x in press]
+                done = sum(r["wf_ok"] if wl == "agents" else r["done"] for r in rs)
+                total = sum(r["wf_started"] if wl == "agents" else r["requests"] for r in rs)
+                ok = [x for x in press if x[p]["failed"] == 0]
+                rel = sorted(goodput(x[p]) / max(goodput(r) for r in x.values() if r["failed"] == 0) for x in ok)
+                speed = f"{sum(rel) / len(rel):5.3f} {ks.pct(rel, 10):5.3f}" if rel else f"{'-':>5} {'-':>5}"
+                m = lambda k: sum(r[k] for r in rs) / len(rs)   # noqa: E731
+                q = lambda k, pc=50: ks.pct([r[k] for r in rs], pc)   # noqa: E731
+                replay = sum(r["tok_recompute"] for r in rs) / max(1, sum(r["tok_gen"] for r in rs))
+                print(f"{p:16} {done / total:9.1%} {1 - len(ok) / len(press):7.0%} {m('fail_all'):7.2f} | {speed}"
+                      f" {len(ok) / len(press):5.0%} | {m('evictions'):6.1f} {m('pauses'):6.1f} | {replay:6.2f}"
+                      f" {q('wait_max_s', 90):6.0f} {q('gap_max_s', 90):6.0f} {q('ttft_p50_s'):6.0f}", file=out)
+    print("\ncompleted = requests (generic) or workflows with no errored request (agents); err pts = points with an"
+          " errored request; err-all = 'Context size has been exceeded' events per run, each erroring every request in"
+          " flight; speed = completed per hour of the policy's own run time vs the fastest error-free policy, only at"
+          " points where it made no error (mean, p10), at = share of such points; evict / pause = per run; replay ="
+          " replayed per generated token; wait90 / gap90 = p90 over points of the longest wait of a paused or evicted"
+          " request and of the worst pause between two tokens (s); ttft50 = median over points of the median"
+          " first-token time (s). For policies that error, latencies cover only requests that did not error.", file=out)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out")
-    ap.add_argument("--summarize")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--out", help="directory for grid.json and results.jsonl (rows are appended)")
+    ap.add_argument("--summarize", nargs="+", metavar="DIR", help="compare the policies over these grids, pooled")
     ap.add_argument("--grid", default="agents,generic")
     ap.add_argument("--seeds", type=int, default=2)
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 4))
@@ -126,10 +136,12 @@ def main():
     ap.add_argument("--wall-limit", type=float, default=600)
     ap.add_argument("--limit", type=int, default=0, help="only the first N grid points (a quick check)")
     ap.add_argument("--only", default="", help="keep grid points matching key=value,... (e.g. attn=shared,pool=65536)")
-    ap.add_argument("--extra", default="", help="kvswap_sim.py flags added at every point, e.g. '--gather'")
+    ap.add_argument("--extra", default="", help="kvswap_sim.py flags added at every point, e.g. '--model dense27b'")
     a = ap.parse_args()
     if a.summarize:
         return summarize(a.summarize)
+    if not a.out:
+        ap.error("--out or --summarize is required")
     os.makedirs(a.out, exist_ok=True)
     grids = {"agents": agents_grid, "generic": generic_grid}
     cfgs = [c for g in a.grid.split(",") for c in grids[g]()]
@@ -150,7 +162,7 @@ def main():
             f.flush()
             if i % 20 == 0 or i == len(jobs):
                 print(f"{i}/{len(jobs)} points, {time.monotonic() - t0:.0f} s", file=sys.stderr)
-    summarize(a.out)
+    summarize([a.out])
 
 
 if __name__ == "__main__":
