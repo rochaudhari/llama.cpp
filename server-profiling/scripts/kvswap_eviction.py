@@ -4,11 +4,13 @@ kvswap_grid.py. Runs are read from and written to data/kvswap-sim/ (--data).
   followup  run policies on the generic grid points where a base grid evicted anything
   compare   paired comparison of policy runs (label=policy@run), by model and output tail, points that evict
   summary   every policy of one grid, both models pooled, by workload and output tail
+  outcomes  completions, errors and speed when error-free, for policies that may error (the watermark comparison)
   sample    one of the quick experiments below, on points drawn from grid11 (and grid10 for agent loads)
 
 usage: kvswap_eviction.py followup --out grid11 --policies prop,prop-ff [--base grid10] [--extra '--resume-room 2']
        kvswap_eviction.py compare old=prop@grid11 ff=prop-ff@grid11
        kvswap_eviction.py summary grid13
+       kvswap_eviction.py outcomes --runs grid14 --policies master,watermark-pause,admit-evict
        kvswap_eviction.py sample room
 """
 import argparse
@@ -165,6 +167,51 @@ def summary(a):
           " between two tokens; ttft and lat99 (p99 latency of the smaller / larger half of requests) are medians over"
           " points (s); lwait90 = p90 over points of the longest wait without progress of any request; wf_max = median"
           " over points of the slowest workflow (s)")
+
+
+# outcomes ----------------------------------------------------------------------------------------------------------
+
+def outcomes(a):
+    """Policies that may error, where goodput over a run's own length rewards erroring (a run that errors requests
+    ends early): completions and errors first, then speed only where a policy made no error. Rows are the points under
+    pressure, where any of the policies paused, evicted or errored. --policies takes names or label=name pairs."""
+    specs = [x.split("=") if "=" in x else (x, x) for x in a.policies.split(",")]
+    for wl in ("agents", "generic"):
+        for tail in TAILS:
+            pts = []
+            for model in MODELS:
+                d = collections.defaultdict(dict)
+                for run in a.runs.split(","):
+                    for r in load(a.data, f"{run}-{model}-{tail}"):
+                        if r["workload"] == wl:
+                            d[kg.point_key(r)][r["policy"]] = r
+                pts += [{label: v[p] for label, p in specs} for v in d.values() if all(p in v for _, p in specs)]
+            press = [x for x in pts if any(r["drops"] or r["pauses"] or r["failed"] for r in x.values())]
+            if not press:
+                continue
+            unit = "workflows" if wl == "agents" else "requests"
+            print(f"\n{wl}, {tail} tail: {len(press)} of {len(pts)} points under pressure, both models")
+            print(f"{'policy':16} {'completed':>9} {'err pts':>7} {'err-all':>7} | {'speed':>5} {'p10':>5} {'at':>5} |"
+                  f" {'evict':>6} {'pause':>6} | {'wait90':>6} {'gap90':>6} {'ttft50':>6}")
+            for label, _ in specs:
+                rs = [x[label] for x in press]
+                done = sum(r["wf_ok"] if wl == "agents" else r["done"] for r in rs)
+                total = sum(r["wf_started"] if wl == "agents" else r["requests"] for r in rs)
+                ok = [x for x in press if x[label]["failed"] == 0]
+                rel = sorted(kg.goodput(x[label]) / max(kg.goodput(r) for r in x.values() if r["failed"] == 0) for x in ok)
+                speed = f"{sum(rel) / len(rel):5.3f} {ks.pct(rel, 10):5.3f}" if rel else f"{'-':>5} {'-':>5}"
+                m = lambda k: sum(r[k] for r in rs) / len(rs)   # noqa: E731
+                q = lambda k, pc=50: ks.pct([r[k] for r in rs], pc)   # noqa: E731
+                print(f"{label:16} {done / total:9.1%} {1 - len(ok) / len(press):7.0%} {m('fail_all'):7.2f} | {speed}"
+                      f" {len(ok) / len(press):5.0%} | {m('drops'):6.1f} {m('pauses'):6.1f} |"
+                      f" {q('wait_max_s', 90):6.0f} {q('gap_max_s', 90):6.0f} {q('ttft_p50_s'):6.0f}")
+    print("\ncompleted = requests (generic) or workflows with no errored request (agents); err pts = points with an"
+          " errored request; err-all = 'Context size has been exceeded' events per run, each erroring every request in"
+          " flight; speed = completed per hour of the policy's own run time vs the fastest error-free policy, only at"
+          " points where it made no error (mean, p10), at = share of such points; evict / pause = per run; wait90 /"
+          " gap90 = p90 over points of the longest wait of a paused or evicted request and of the worst pause between"
+          " two tokens (s); ttft50 = median over points of the median first-token time (s). For policies that error,"
+          " latencies cover only requests that did not error.")
 
 
 # sample: policies and instruments that only these experiments use --------------------------------------------------
@@ -465,10 +512,13 @@ def main():
     p.add_argument("--workload", default="generic")
     p = sub.add_parser("summary")
     p.add_argument("run", help="a grid prefix, e.g. grid13 for grid13-<model>-<tail>")
+    p = sub.add_parser("outcomes")
+    p.add_argument("--runs", default="grid14", help="grid prefixes to merge, e.g. grid14,grid15")
+    p.add_argument("--policies", default="master,watermark-pause,admit-evict")
     p = sub.add_parser("sample")
     p.add_argument("experiment", choices=list(EXPERIMENTS))
     a = ap.parse_args()
-    {"followup": followup, "compare": compare, "summary": summary, "sample": sample}[a.cmd](a)
+    {"followup": followup, "compare": compare, "summary": summary, "outcomes": outcomes, "sample": sample}[a.cmd](a)
 
 
 if __name__ == "__main__":

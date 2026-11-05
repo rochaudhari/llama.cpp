@@ -58,6 +58,10 @@ For the v2 policy study, KVSWAP-POLICY.md lists the exact commands. For example:
 python3 scripts/kvswap_eviction.py followup --out grid11 --policies prop,prop-ff   # needs grid10
 python3 scripts/kvswap_eviction.py sample room                                     # needs grid10 and grid11
 python3 scripts/kvswap_eviction.py summary grid13
+# result 8: pausing at free-cell watermarks (watermark-pause) vs master and the design (admit-evict)
+python3 scripts/kvswap_grid.py --out data/kvswap-sim/grid14-moe30b-heavy --policies master,watermark-pause,admit-evict \
+    --extra "--idle-before-load --out-margin 1.0 --model moe30b --out-tail heavy"
+python3 scripts/kvswap_eviction.py outcomes --runs grid14 --policies master,watermark-pause,admit-evict
 ```
 
 ## Copy costs

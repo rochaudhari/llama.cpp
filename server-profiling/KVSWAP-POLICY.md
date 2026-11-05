@@ -2,7 +2,7 @@
 
 The v2 KV-swap branch (`llama-kv-swap-mvp-v2`, 3fa45f3ce) implements its memory estimator (SPEC-0001) and request pause and wait (SPEC-0001.5). Admission (SPEC-0002), replay (SPEC-0003) and eviction (SPEC-0004) are drafts. This note proposes the policy those drafts leave open, and checks it and v2's own rules in the simulator described in KVSWAP.md.
 
-Nothing here is implemented in llama.cpp or was run on a GPU. Every number comes from `scripts/kvswap_sim.py`, whose step and copy costs are fitted to A40 measurements.
+Nothing here is implemented in llama.cpp or was run on a GPU. Every number comes from `scripts/kvswap_sim.py`, whose step and copy costs are fitted to A40 measurements. Result 8 compares the design with a later branch that pauses requests at free-cell watermarks instead of evicting them.
 
 ## Proposal
 
@@ -206,6 +206,41 @@ Both models pooled; goodput is mean / p10 vs the best of the four:
 - **The cost:** in generic loads, evicted requests wait about twice as long as with `v2-g` (21 against 11 minutes at the p90 point with the heavy tail). In agent loads they wait about 20% longer. This comes from strict oldest-first resume plus the quarter-pool slack.
 - **The cap only binds on agent loads with 16 slots.** There it costs 1-2% goodput (worst point 0.81 against 0.91 without it) and cuts the longest waits by 13-33%.
 
+### 8. Pausing at watermarks instead of evicting (grid14, grid15)
+
+A later branch, `llama-kv-swap-mvp-v3-clean` (ced8d91dd), drops eviction and pauses instead (`LLAMA_SERVER_KV_WATERMARKS=20,10`):
+- at 20% free cells, only the oldest half of the running requests run, and admissions are held;
+- at 10% free, only the oldest runs;
+- paused requests keep their KV, and the levels drop only after a request finishes;
+- a step that still doesn't fit takes master's path, which errors every request.
+
+Simulator policies, with descriptive aliases:
+- `watermark-pause` (alias of `v3-wm`) is modelled from that code. It includes llama-server's deferred queue (a held request is retried once per released slot) and the one-hour pause timeout.
+- `master` is master with its retry at half the batch size: a step processes what fits, and only when no token fits does every request get an error.
+- `admit-evict` (alias of `proposal`) is the design above.
+
+Points under pressure (any of the three paused, evicted or errored), both models, 1,206-1,500 points per load. Each cell is master / watermark-pause / admit-evict:
+
+| load | completed | points with errors | "error everyone" events per run | speed when error-free (share of points error-free) |
+|---|---|---|---|---|
+| agents, heavy tail | 9% / 46% / 100% | 98% / 75% / 0% | 7.4 / 4.7 / 0 | 1.00 (2%) / 0.72 (25%) / 1.00 (100%) |
+| agents, light tail | 9% / 95% / 100% | 98% / 31% / 0% | 7.4 / 0.5 / 0 | 1.00 (2%) / 0.64 (69%) / 1.00 (100%) |
+| generic, heavy tail | 33% / 72% / 100% | 93% / 71% / 0% | 14.2 / 6.2 / 0 | 1.00 (7%) / 0.94 (29%) / 1.00 (100%) |
+| generic, light tail | 28% / 80% / 100% | 90% / 52% / 0% | 14.9 / 4.3 / 0 | 1.00 (10%) / 0.94 (48%) / 1.00 (100%) |
+
+Columns:
+- **completed:** requests for generic loads; for agent loads, workflows in which every request finished. There are no client retries.
+- **"error everyone":** master's "Context size has been exceeded" path. Each event errors every request in flight, paused ones included.
+- **speed when error-free:** completed per hour of the policy's own run time, measured only at points where it made no error, and compared with the fastest error-free policy there. A run that errors requests ends early, so plain goodput would reward errors.
+
+Findings:
+- **Pausing can't free memory.** When the requests still running outgrow the free cells, master's path errors every request. Errors are most frequent in small pools and with long outputs: in 32K pools, 51-100% of runs under pressure had errors.
+- **Where it makes no error, `watermark-pause` is 6-36% slower than `admit-evict`.** Paused requests keep their KV, so batches shrink. It pauses 410-3,773 times per run, even on agent loads where `admit-evict` never evicts.
+- **An eviction fallback alone doesn't close the gap.**
+  - `v3-evict` (`watermark-pause` that evicts instead of erroring everyone) completes everything, except a few one-hour pause timeouts at 1% of heavy generic points, but stays 12-35% slower than `admit-evict`.
+  - `prop-pause` (`admit-evict` with v3's pausing added) is 6-19% slower.
+  - On generic loads, pausing cuts replay, from about 0.5 to 0.05-0.30 replayed tokens per generated token. But the smaller batches cost more than the replay saved.
+
 ## Limits
 
 - Simulation only, calibrated on one A40 with two models (KVSWAP.md). None of it is implemented in llama.cpp.
@@ -237,6 +272,11 @@ for m in moe30b dense27b; do for t in light heavy; do
   done
   python3 kvswap_grid.py --out ../data/kvswap-sim/grid13-$m-$t --policies proposal,proposal-nocap,v2-g,v2-lit \
       --extra "$X --model $m --out-tail $t"
+  # result 8: the watermark branch, then the two pause-then-evict hybrids
+  python3 kvswap_grid.py --out ../data/kvswap-sim/grid14-$m-$t --policies master,watermark-pause,admit-evict \
+      --extra "$X --model $m --out-tail $t"
+  python3 kvswap_grid.py --out ../data/kvswap-sim/grid15-$m-$t --policies v3-evict,prop-pause,admit-evict \
+      --extra "$X --model $m --out-tail $t"
 done; done
 # follow-ups: generic points where grid10 evicted anything, both models and tails
 python3 kvswap_eviction.py followup --out grid11 --policies v2-g,v2-new,v2-cap,prop,prop-ff,prop-cap
@@ -255,4 +295,6 @@ done
 python3 kvswap_grid.py --summarize ../data/kvswap-sim/grid10-moe30b-heavy
 python3 kvswap_eviction.py summary grid13
 python3 kvswap_eviction.py compare old=prop@grid11r4 ff=prop-ff@grid11f-r4
+python3 kvswap_eviction.py outcomes --runs grid14 --policies master,watermark-pause,admit-evict
+python3 kvswap_eviction.py outcomes --runs grid15 --policies v3-evict,prop-pause,admit-evict
 ```
